@@ -106,6 +106,11 @@ path = "examples/recipes/show_experience.rs"
 name = "show_capture"
 path = "examples/recipes/show_capture.rs"
 
+# Authored with only the cinematic kit (docs/CINEMATIC_AUTHORING.md + recipes).
+[[example]]
+name = "weather_satellite"
+path = "examples/weather_satellite.rs"
+
 # Dev/test builds keep line tables (so RUST_BACKTRACE still symbolicates file:line)
 # but drop full type/variable DWARF. With ~50 integration-test binaries + examples
 # each statically embedding the crate + a generics-heavy dep graph (taffy), full
