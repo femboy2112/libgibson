@@ -108,22 +108,32 @@ fn scope(t: f64) -> Option<(PlotSpec, PlotView)> {
     Some((spec, view))
 }
 
+/// The spectrum's resonances: `(centre Hz, amplitude, half-width as a fraction of
+/// the centre)`. Public so the F1 Resonance->Orbit slice annotates the very same
+/// peaks the film's Spectrum scene draws, never a second copy that could drift.
+pub const SPECTRUM_PEAKS: [(f64, f64, f64); 3] =
+    [(6.0, 40.0, 0.06), (45.0, 100.0, 0.05), (310.0, 55.0, 0.04)];
+
+/// The spectrum's power at frequency `f` (Hz): a `4/sqrt(f)` floor plus the three
+/// Lorentzian [`SPECTRUM_PEAKS`]. Pure; the one definition of the observable.
+pub fn spectrum_power(f: f64) -> f64 {
+    let floor = 4.0 / f.sqrt();
+    let p: f64 = SPECTRUM_PEAKS
+        .iter()
+        .map(|&(f0, amp, wid)| amp / (1.0 + ((f - f0) / (f0 * wid)).powi(2)))
+        .sum();
+    floor + p
+}
+
 /// A log-frequency power spectrum with a cursor that sweeps across it.
-fn spectrum(t: f64) -> Option<(PlotSpec, PlotView)> {
+pub fn spectrum(t: f64) -> Option<(PlotSpec, PlotView)> {
     const LO: f64 = 1.0;
     const HI: f64 = 1000.0;
     const SAMPLES: usize = 600;
-    // (centre Hz, amplitude, half-width as a fraction of the centre)
-    let peaks = [(6.0, 40.0, 0.06), (45.0, 100.0, 0.05), (310.0, 55.0, 0.04)];
     let pts: Vec<(f64, f64)> = (0..SAMPLES)
         .map(|i| {
             let f = LO * (HI / LO).powf(i as f64 / (SAMPLES - 1) as f64);
-            let floor = 4.0 / f.sqrt();
-            let p: f64 = peaks
-                .iter()
-                .map(|&(f0, amp, wid)| amp / (1.0 + ((f - f0) / (f0 * wid)).powi(2)))
-                .sum();
-            (f, floor + p)
+            (f, spectrum_power(f))
         })
         .collect();
     // The cursor sweeps the whole band in ~6 s, then rests at the top edge.

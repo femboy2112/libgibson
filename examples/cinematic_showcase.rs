@@ -31,6 +31,8 @@
 //!   cargo run --release --example cinematic_showcase -- seq DIR [W H]  # 20fps ANSI frames -> DIR
 //!   cargo run --release --example cinematic_showcase -- shot T [PATH]  # one raw raster frame -> PPM
 //!   cargo run --release --example cinematic_showcase -- dump [W H]     # a few key frames as text
+//!   cargo run --example cinematic_showcase -- resonance T [PATH] [W H] # F1 Resonance->Orbit frame -> PPM
+//!   cargo test --example cinematic_showcase                            # F1 identity + determinism proofs
 
 #[path = "cinematic_showcase/look.rs"]
 mod look;
@@ -38,6 +40,8 @@ mod look;
 mod observatory;
 #[path = "cinematic_showcase/reel.rs"]
 mod reel;
+#[path = "cinematic_showcase/resonance.rs"]
+mod resonance;
 #[path = "cinematic_showcase/shot.rs"]
 mod shot;
 #[path = "cinematic_showcase/showcase.rs"]
@@ -218,6 +222,44 @@ fn main() -> io::Result<()> {
             .write_ppm(std::io::BufWriter::new(file))
             .expect("write ppm");
         println!("showcase: raw frame at {t:.1}s -> {path}");
+        return Ok(());
+    }
+
+    // F1 "Resonance -> Orbit" slice: one frame of the plot -> Orbital crossfade at edit
+    // time T (0..6 s) to PPM, with the receipt-law verdict and a bit-stability
+    // fingerprint: `cinematic_showcase resonance T [PATH] [W H]`.
+    if args.get(1).map(String::as_str) == Some("resonance") {
+        let t: f32 = args.get(2).and_then(|s| s.parse().ok()).unwrap_or(3.0);
+        let path = args
+            .get(3)
+            .cloned()
+            .unwrap_or_else(|| "resonance.ppm".to_string());
+        let (dw, dh) = showcase::master_size(120, 36);
+        let w: u16 = args.get(4).and_then(|s| s.parse().ok()).unwrap_or(dw);
+        let h: u16 = args.get(5).and_then(|s| s.parse().ok()).unwrap_or(dh);
+        let bytes = resonance::ppm_bytes(&resonance::frame_raster(t, w, h));
+        std::fs::write(&path, &bytes)?;
+        // Run the real receipt law on the very experience the frame was built from.
+        let side = resonance::plot_side(t as f64, w, h).expect("annotated spectrum compiles");
+        let exp = resonance::experience_from_anchors(
+            &resonance::anchors(&side.layout),
+            resonance::seed_of,
+        );
+        let law = resonance::orbit_law(&exp, resonance::PEAK_KEY, w, h, Duration::from_secs(1));
+        println!(
+            "resonance: t={t:.2}s {w}x{h} cells -> {path} ({} bytes) fnv64={:016x}",
+            bytes.len(),
+            resonance::fnv64(&bytes)
+        );
+        println!(
+            "resonance: selected={:?} receipt-law violations={:?}",
+            law.presented
+                .receipt
+                .selected
+                .as_ref()
+                .map(|k| k.to_string()),
+            law.violations()
+        );
         return Ok(());
     }
 
