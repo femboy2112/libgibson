@@ -194,3 +194,10 @@ opt-level = 3
 lto = true
 codegen-units = 1
 panic = "unwind"
+
+# C137 fusion REJECTION-gate instrument: renders MusicalArgument::fusion through the production
+# compile -> perform_argument(BAND) path and measures the nine calibrated gates R1..R9 on the Score
+# (multi-seed table). Gates only REJECT; the ear is the oracle. Not shipped.
+[[example]]
+name = "fusion_gates"
+path = "examples/fusion_gates.rs"
