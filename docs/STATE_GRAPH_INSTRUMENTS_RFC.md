@@ -1,0 +1,11 @@
+# Consumer-independent state graph and trace instruments
+
+2026-12-01. R0 design / NOT IMPLEMENTED. Optional future UI research; no existing release, ABI or stability tier changes. Public generic proposal with synthetic examples only.
+
+Applications authoring typed state machines, game logic, workflows and simulation graphs need coherent terminal graph visualization, editing and causal trace inspection. Do not couple the renderer to a particular state-machine runtime, model, application ontology, scheduler or authority system.
+
+Review experimental semantic UI (UI_LAYER.md), form controls, keyed focus, typed actions, Blades, list/table virtualization, surface/layout, input ownership and stage/motion APIs first. Prefer composition using existing controls; add only missing generic reusable primitives justified by synthetic consumer demos.
+
+Proposed neutral view model: stable node/edge IDs, labels, style/semantic status, grouping, port/edge direction, selected item, bounded graph/layout geometry, read-only trace entries and typed property descriptors. Host supplies validated data and accepts/refuses typed edit intent. Graph projection is never authoritative runtime state. Generic graph layout, focus, keyboard navigation, selection, add/delete/connect intents, inspector, timeline scrubbing, search/zoom/pan, undo/redo requests, validation diagnostics, active-transition overlays and accessible list/table fallback. No generated executable UI, policy evaluation, file or network effects in rendering. Preserve existing UI and terminal ownership; hidden views quiescent.
+
+Build order: inventory/reuse -> bounded read-only DAG and cyclic graph display -> keyboard-first edit intents and property panel -> generic trace/timeline/active state -> headless demo and narrow public API review. Tests: empty/disconnected/cyclic/large graph, duplicate/missing IDs, source state unchanged by presentation, semantic status legibility in monochrome/ANSI16/truecolor, deterministic headless snapshots, resize and small PTY, focus/terminal recovery, bounded graph/layout cost, reduced motion, hidden quiescence, no ABI regression. Fallback operable without pointer or graphics protocols. No hard performance claim until measured on actual hosts. R0 source/design only; validate release contract and regression suite before implementation or tier promotion.
