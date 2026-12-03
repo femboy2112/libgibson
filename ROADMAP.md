@@ -44,6 +44,27 @@ the current stable-pin consumer release train.
   use under inference-like load, downstream live testing, SDK/MSRV/ABI qualification and
   honest disclosure of unsupported platforms. No screenshot-only substitute for a live gate.
 
+### HD graphical terminal — terminal roots are a release gate
+
+The flagship native consumer must be a **professional high-definition graphical terminal**,
+not a generic GUI with a monospace theme. Target a real 1920×1080 progressive framebuffer
+reference (1080p), with dynamic resize and HiDPI rather than a fixed resolution cap.
+Qualify both terminal-grade native semantic views and an embeddable real PTY/VT surface.
+Preserve terminal keyboard workflow, streaming and scrollback/live-region separation, truecolor,
+cell alignment where required, Unicode/font fallback, selection/copy, caret and paste.
+Render text directly at physical pixel resolution, with proper glyph rasterization and caching.
+Composite full-source-resolution animated character/scene layers independently of terminal
+cell reduction, with alpha, clipping, scaling and motion. Never upscale a low-resolution
+terminal screenshot to claim HD fidelity.
+
+Release blockers: live HD native reference and offscreen capture, pinned-font layout/legibility
+and source-pixel oracles (early-cell-reduction negative control), real PTY/TUI interoperability,
+focus isolation, preserved original ANSI/TTY/SSH workflow and exact-head regressions, downstream
+live avatar/text fidelity and measured responsiveness under inference-like memory/CPU load.
+Use public synthetic assets in library tests. Degrade ambient effects before text or cancellation;
+no mandatory GUI dependency in terminal-only builds. See the HD acceptance subsection of
+[#475](https://github.com/femboy2112/libgibson/issues/475) for the complete criteria.
+
 **Scope boundary:** LibGibson owns presentation, not consumer inference, privileged actions,
 private assets, host permissions or application persistence. Terry Davis' Motorcycle
 principle: direct, inspectable control over the engine, with minimal platform adapters
