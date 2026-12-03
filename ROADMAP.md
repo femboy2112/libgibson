@@ -36,9 +36,11 @@ the current stable-pin consumer release train.
 - Then qualify a useful consumer desktop slice: live conversation, input, menus/settings,
   status and permission controls, animated source-resolution presence plane, optional
   embedded terminal. One application state, no duplicated controller or manual switch maze.
-- Make native the normal automatic desktop presentation **only after** consumer qualification;
-  retain explicit terminal override and TTY/SSH/headless fallback. Continue existing
-  maintenance and motion/figure work in parallel on compatible seams.
+- Make in-place native the normal automatic presentation on a qualified cooperative terminal
+  host **only after** consumer qualification. Stock/unsupported terminals remain in-place ANSI
+  by default; explicit standalone-window mode and terminal override remain available. Desktop
+  launch without a terminal may open a native window. Continue existing maintenance and
+  motion/figure work in parallel on compatible seams.
 - Release requires exact-candidate terminal regressions, pre-quantization negative controls,
   native window lifecycle/input/DPI/accessibility tests, PTY focus isolation, bounded resource
   use under inference-like load, downstream live testing, SDK/MSRV/ABI qualification and
@@ -64,6 +66,29 @@ live avatar/text fidelity and measured responsiveness under inference-like memor
 Use public synthetic assets in library tests. Degrade ambient effects before text or cancellation;
 no mandatory GUI dependency in terminal-only builds. See the HD acceptance subsection of
 [#475](https://github.com/femboy2112/libgibson/issues/475) for the complete criteria.
+
+### Same-window launch — P0, no compulsory extra window
+
+When launched from a compatible terminal, the native consumer must occupy the **existing
+window and launching tab**, returning to the original shell and scrollback on exit or
+failure. A terminal session lease is not ownership of the OS window. MATE Terminal's
+GTK/VTE host must cooperate; evaluate a minimal MATE/VTE host adapter first, with a
+general-purpose LibGibson-compatible terminal host as the fallback design if required.
+Do not silently alter the user's installed terminal or desktop defaults.
+
+Separate embeddable surface/event adapters from standalone window ownership. The host
+retains its event loop, original VTE/PTY/shell, and scoped tab focus while presenting
+the native view. Authenticate any local attachment handshake and restore on close,
+cancel or failure. No foreign-window overlays, global input hooks or assumed X11/Wayland
+embedding support. Unmodified unsupported terminals stay in-place ANSI by default;
+new native windows are explicitly requested (or normal for non-terminal desktop launch).
+
+Release gate: real same-window/same-tab identity, no extra top-level window, native
+text/animated RGBA composition, correct resize/input/focus, original shell/scrollback
+restoration on exit and crash, two-tab isolation, wrong-tab/unsupported-host negative
+controls and explicit separate-window mode. Qualify actual MATE host behavior where
+available; record unsupported/unverified cells. See [#475](https://github.com/femboy2112/libgibson/issues/475)
+for the full launch/attachment contract.
 
 **Scope boundary:** LibGibson owns presentation, not consumer inference, privileged actions,
 private assets, host permissions or application persistence. Terry Davis' Motorcycle
