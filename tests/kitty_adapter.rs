@@ -5,7 +5,8 @@
 //! emits nothing (the byte-identical-fallback invariant at the adapter layer).
 
 use gibson::graphics::adapter::{BoxRoute, TerminalGraphicsAdapter};
-use gibson::graphics::kitty::{FallbackReason, PLACEHOLDER};
+use gibson::graphics::frame::BoxFallback;
+use gibson::graphics::kitty::{CacheLimits, FallbackReason, PLACEHOLDER};
 use gibson::node::Node;
 use gibson::raster::RgbaRaster;
 use gibson::ui::prelude::*;
@@ -205,4 +206,86 @@ fn steady_state_resident_box_emits_zero_bytes_on_the_second_frame() {
         second.len()
     );
     adapter.commit();
+}
+
+// ---------------------------------------------------------------------------------------------
+// Per-frame upload budget on the LIVE adapter path — GAP 1 of the #475 Kitty audit. The adapter
+// previously advertised CacheLimits::max_frame_bytes but never enforced it; it now budgets its
+// frame plan from that limit. A `sprite` is 64x48 RGBA = 12288 raw bytes -> 16384 base64 payload.
+// ---------------------------------------------------------------------------------------------
+
+/// A distinct second sprite (one pixel changed), so it gets its own content id and its own
+/// upload rather than coalescing with `sprite`.
+fn sprite_distinct() -> Arc<RgbaRaster> {
+    let base = sprite();
+    let mut px: Vec<[u8; 4]> = base.pixels().to_vec();
+    px[9] = [3, 5, 7, 255];
+    Arc::new(RgbaRaster::from_pixels(64, 48, px).expect("valid synthetic raster"))
+}
+
+/// Lower a column of two distinct `pixel_image`s to a frame.
+fn compile_two_pixel_tree(a: &Arc<RgbaRaster>, b: &Arc<RgbaRaster>) -> Compiled<()> {
+    let tree = column::<()>()
+        .width(80)
+        .height(24)
+        .child(pixel_image(Arc::clone(a), (40, 12)))
+        .child(pixel_image(Arc::clone(b), (40, 12)));
+    let mut ui: UiRuntime<()> = UiRuntime::new(skins::SWISS_SIGNAL);
+    ui.frame(
+        &tree,
+        UiEnvironment {
+            width: 80,
+            height: 24,
+            ..Default::default()
+        },
+        Duration::ZERO,
+    )
+    .expect("compile frame")
+}
+
+#[allow(clippy::field_reassign_with_default)] // CacheLimits is #[non_exhaustive]
+fn limits_with_frame_budget(max_frame_bytes: usize) -> CacheLimits {
+    let mut limits = CacheLimits::default();
+    limits.max_frame_bytes = max_frame_bytes;
+    limits
+}
+
+/// With a per-frame upload budget of exactly one sprite's payload, the first pixel box uploads
+/// and the second distinct box is deferred to the cell fallback this frame — proving the adapter
+/// enforces CacheLimits::max_frame_bytes on the route it actually drives.
+#[test]
+fn frame_budget_defers_the_second_distinct_upload_on_the_live_route() {
+    let a = sprite();
+    let b = sprite_distinct();
+    let mut compiled = compile_two_pixel_tree(&a, &b);
+    let mut adapter = TerminalGraphicsAdapter::with_cache_limits(limits_with_frame_budget(16384));
+
+    let report = adapter.adapt(
+        &mut compiled.node,
+        Capability::Supported,
+        ColorDepth::TrueColor,
+        false,
+        |_| None,
+    );
+
+    assert_eq!(report.boxes.len(), 2, "two pixel boxes");
+    assert!(
+        matches!(report.boxes[0], BoxRoute::Pixels { .. }),
+        "first box uploads within budget, got {:?}",
+        report.boxes[0]
+    );
+    assert_eq!(
+        report.boxes[1],
+        BoxRoute::PlanFallback(BoxFallback::FrameBudget),
+        "the second distinct box is deferred over the frame budget",
+    );
+
+    // The deferred box kept the cell fallback: there is still a placeholder box (the first) in
+    // the tree, and exactly one upload was queued.
+    let bytes = adapter.take_graphics();
+    let uploads = bytes
+        .windows(b"\x1b_Ga=t".len())
+        .filter(|w| *w == b"\x1b_Ga=t")
+        .count();
+    assert_eq!(uploads, 1, "only the admitted box uploaded");
 }

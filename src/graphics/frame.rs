@@ -27,6 +27,13 @@ pub enum BoxFallback {
     SizeConflict,
     /// The box has zero columns or zero rows.
     EmptyBox,
+    /// This frame's upload-byte budget ([`CacheLimits::max_frame_bytes`](super::kitty::CacheLimits::max_frame_bytes))
+    /// is already spent by earlier uploads, so this fresh upload is deferred to a later frame;
+    /// the box keeps the cell encoder this frame. The cache is left untouched, so the next frame
+    /// re-attempts the upload (design section 18: the rest is deferred to later frames). The
+    /// first upload of a frame is always admitted, so an image larger than the whole budget is
+    /// never starved.
+    FrameBudget,
 }
 
 /// What `KittyFramePlan::place` decided for one image box.
@@ -87,11 +94,29 @@ pub struct KittyFramePlan {
     frame_uploaded: Vec<u32>,
     /// The first box size each id got in the in-flight frame (recorded on commit).
     frame_sizes: BTreeMap<u32, (u16, u16)>,
+    /// Base64 payload bytes allowed per frame ([`CacheLimits::max_frame_bytes`](super::kitty::CacheLimits::max_frame_bytes)).
+    /// `0` disables the budget: the standalone plan is unbudgeted, so a caller that drives it
+    /// directly sees no deferral. The adapter sets this from its cache limits.
+    frame_budget_bytes: usize,
+    /// Base64 payload bytes that fresh uploads have queued in the in-flight frame, measured
+    /// against `frame_budget_bytes`. Reset by [`begin_frame`](Self::begin_frame).
+    frame_payload_bytes: usize,
 }
 
 impl KittyFramePlan {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// A plan whose per-frame upload budget is `max_frame_bytes` base64 payload bytes (the
+    /// [`CacheLimits::max_frame_bytes`](super::kitty::CacheLimits::max_frame_bytes) value). `0`
+    /// means unbudgeted. The terminal adapter builds the plan this way so the live route enforces
+    /// the budget; [`new`](Self::new) stays unbudgeted for direct callers and tests.
+    pub fn with_budget(max_frame_bytes: usize) -> Self {
+        Self {
+            frame_budget_bytes: max_frame_bytes,
+            ..Self::default()
+        }
     }
 
     /// Starts a frame. Anything the previous frame emitted but never committed is treated as not
@@ -108,6 +133,7 @@ impl KittyFramePlan {
         self.frame_uploaded.clear();
         self.frame_sizes.clear();
         self.fallbacks.clear();
+        self.frame_payload_bytes = 0;
         // An eviction delete the cache already paid for is re-sent, first, ahead of any upload.
         self.uploads.extend_from_slice(&self.unconfirmed_evictions);
         self.phase = Phase::Open;
@@ -132,6 +158,27 @@ impl KittyFramePlan {
             return self.fall_back(BoxFallback::EmptyBox);
         }
         let size = (cols.min(MAX_PLACEHOLDER_DIM), rows.min(MAX_PLACEHOLDER_DIM));
+
+        // Per-frame upload budget (CacheLimits::max_frame_bytes). Peek the fresh-upload payload
+        // before `ensure` (same discipline as rule 10): a box that would push this frame past the
+        // budget is deferred, leaving the cache untouched so the next frame re-attempts it. The
+        // first upload of a frame is always admitted (`frame_payload_bytes == 0`), so an image
+        // larger than the whole budget still makes progress instead of never appearing. A hit or
+        // a refused image reports 0 payload and is never deferred for budget.
+        let upload_estimate = if self.frame_budget_bytes != 0 {
+            cache.would_upload_payload_bytes(raster)
+        } else {
+            0
+        };
+        if upload_estimate != 0
+            && self.frame_payload_bytes != 0
+            && self
+                .frame_payload_bytes
+                .saturating_add(upload_estimate)
+                > self.frame_budget_bytes
+        {
+            return self.fall_back(BoxFallback::FrameBudget);
+        }
 
         // Rule 10: peek before `ensure`, so a refused box leaves the cache untouched.
         if cache.would_evict(raster) && !self.unconfirmed_evictions.is_empty() {
@@ -160,6 +207,11 @@ impl KittyFramePlan {
             self.uploads.extend_from_slice(&bytes);
             self.frame_uploaded.push(id);
             self.suspect.remove(&id);
+            // Charge this fresh upload's base64 payload against the frame budget. `upload_estimate`
+            // is the payload the budget peek measured; it is 0 both when the budget is disabled
+            // and on the suspect re-upload path (the content read as resident at peek time), so
+            // that path under-counts rather than over-defers — safe for the bound.
+            self.frame_payload_bytes = self.frame_payload_bytes.saturating_add(upload_estimate);
         }
 
         if self.frame_sizes.get(&id).is_some_and(|&s| s != size) {
@@ -219,9 +271,12 @@ impl KittyFramePlan {
 
     /// Forgets all residency and placement records and any unconfirmed eviction delete. For
     /// teardown and torn-write recovery, after the caller has written the delete-all bytes and
-    /// cleared its `ImageCache`.
+    /// cleared its `ImageCache`. The per-frame upload budget is configuration, not residency, so
+    /// it survives the reset.
     pub fn reset(&mut self) {
+        let budget = self.frame_budget_bytes;
         *self = Self::default();
+        self.frame_budget_bytes = budget;
     }
 
     /// The fallbacks `place` reported since the last [`begin_frame`](Self::begin_frame), in order.

@@ -60,14 +60,17 @@ pub struct TerminalGraphicsAdapter {
 
 impl TerminalGraphicsAdapter {
     pub fn new() -> Self {
-        Self::default()
+        Self::with_cache_limits(CacheLimits::default())
     }
 
-    /// An adapter whose image cache uses `limits` (residency cap, per-upload cap, salt).
+    /// An adapter whose image cache uses `limits` (residency cap, per-upload cap, per-frame
+    /// upload budget, salt). The frame plan is budgeted from `limits.max_frame_bytes`, so the
+    /// live route defers a box that would push a frame's uploads past the budget to a later
+    /// frame (see [`BoxFallback::FrameBudget`](super::frame::BoxFallback::FrameBudget)).
     pub fn with_cache_limits(limits: CacheLimits) -> Self {
         Self {
             cache: ImageCache::with_limits(limits),
-            plan: KittyFramePlan::new(),
+            plan: KittyFramePlan::with_budget(limits.max_frame_bytes),
         }
     }
 

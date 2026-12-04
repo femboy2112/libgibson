@@ -387,6 +387,34 @@ impl ImageCache {
         self.entries.len() >= self.limits.max_resident_images.max(1)
     }
 
+    /// **EXPERIMENTAL** (v0.9 kitty frame plan; not covered by the stability promise).
+    ///
+    /// The base64 payload bytes a fresh [`ensure`](Self::ensure) of `raster` would transmit, or
+    /// `0` when nothing would be uploaded: the content is already resident (a hit uploads
+    /// nothing), or it would be refused (empty or over `max_upload_bytes`). This is the unit
+    /// [`CacheLimits::max_frame_bytes`] budgets: `ceil(width * height * 4 / 3) * 4`, the sum of
+    /// every transmit chunk's payload (chunk framing and the id/size keys are not counted). Pure:
+    /// it mutates nothing, not even the recency tick. The frame plan sums it across a frame and
+    /// peeks before `ensure`, so a box deferred over budget leaves the cache untouched (the same
+    /// discipline as [`would_evict`](Self::would_evict)).
+    pub fn would_upload_payload_bytes(&self, raster: &RgbaRaster) -> usize {
+        let bytes = usize::from(raster.width())
+            .saturating_mul(usize::from(raster.height()))
+            .saturating_mul(4);
+        if bytes == 0 || bytes > self.limits.max_upload_bytes {
+            return 0;
+        }
+        let hash = self.keyed_hash(raster);
+        if self
+            .entries
+            .values()
+            .any(|e| e.hash == hash && e.raster == *raster)
+        {
+            return 0;
+        }
+        bytes.div_ceil(3) * 4
+    }
+
     /// Bytes that free (`d=I`) every image this cache transmitted, evicted ones included (see
     /// [`kitty_delete_all`]).
     pub fn teardown_bytes(&self) -> Vec<u8> {
