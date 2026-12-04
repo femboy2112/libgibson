@@ -497,14 +497,20 @@ fn red_with_probe_applies_known_values_and_keeps_unknown_ones() {
 // in-crate parser tests cover it and the stub slice does not touch them.
 
 #[test]
-fn guard_passive_detection_never_promotes_pixel_capabilities() {
+fn guard_passive_detection_promotes_only_kitty_graphics() {
+    // KITTY ON (src/capability.rs `from_env`): a terminal that self-identifies as kitty opens the
+    // pixel route ENABLED passively — `kitty_graphics` is promoted to `Supported` with no probe
+    // round-trip (the per-frame route gate still demotes under tmux/ssh/non-truecolor). The
+    // surviving invariant this guard protects is that passive detection promotes NOTHING ELSE:
+    // sixel and iterm_images still require the active probe (DA1 attribute 4 / an XTSMGRAPHICS
+    // geometry reply), so they stay `Unknown` here.
     let caps = TerminalCapabilities::from_env(env(&[
         ("TERM", "xterm-kitty"),
         ("COLORTERM", "truecolor"),
         ("KITTY_WINDOW_ID", "1"),
         ("VTE_VERSION", "7600"),
     ]));
-    assert_eq!(caps.kitty_graphics, Capability::Unknown);
+    assert_eq!(caps.kitty_graphics, Capability::Supported);
     assert_eq!(caps.sixel, Capability::Unknown);
     assert_eq!(caps.iterm_images, Capability::Unknown);
 }
