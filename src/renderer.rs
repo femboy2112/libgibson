@@ -545,6 +545,12 @@ impl Renderer {
             RenderMode::Inline => max_inline_rows,
         };
 
+        // Terminal graphics adapter (kitty route): rewrite each pixel-image box to kitty
+        // placeholder cells (pixels) or leave the fitted cells (fallback) BEFORE layout, so
+        // the paint pass below sees the chosen cells. This queues the frame's graphics bytes,
+        // drained into the transaction further down, ahead of the frame's cell bytes.
+        let _route_report = session.adapt_graphics(root, false);
+
         // 1. Layout pass
         let rect = compute_layout(root, term_cols, available_height).map_err(io::Error::other)?;
 
@@ -634,6 +640,10 @@ impl Renderer {
         );
         let mut tx = TerminalTransaction::new(writer, session.sync_updates());
         tx.begin();
+        // Graphics bytes (uploads with their eviction deletes, resize deletes, then virtual
+        // placements) ride ahead of this frame's cell bytes, inside the same transaction
+        // (design section 7). Empty unless a pixel box changed this frame.
+        tx.push(&session.take_graphics());
 
         match self.mode {
             RenderMode::Fullscreen => {
@@ -814,7 +824,9 @@ impl Renderer {
                 Err(f) => {
                     // A prefix (or an unconfirmed flush) may have reached the terminal (Gate G3):
                     // never claim it was left unchanged — void the physical belief so the next
-                    // frame re-establishes the screen.
+                    // frame re-establishes the screen. Graphics residency is unknown too, so
+                    // forget it; the recovery frame re-uploads (design section 8).
+                    session.reset_graphics();
                     self.poison_physical_state();
                     return Err(f.error);
                 }
@@ -851,6 +863,9 @@ impl Renderer {
             && self.inline_top_reserved
             && !is_full_repaint
             && same_inline_height;
+        // The transaction committed: the frame's graphics uploads are now resident and its
+        // placements recorded (design section 6, "resident = written").
+        session.commit_graphics();
         self.physical_uncertain = false;
         self.owed_reanchor = false;
         // Physical-emission truth, advanced only now that the transaction committed: the cells on

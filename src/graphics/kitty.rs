@@ -390,8 +390,14 @@ impl ImageCache {
     /// Bytes that free (`d=I`) every image this cache transmitted, evicted ones included (see
     /// [`kitty_delete_all`]).
     pub fn teardown_bytes(&self) -> Vec<u8> {
-        let ids: Vec<u32> = self.transmitted.iter().copied().collect();
-        kitty_delete_all(&ids)
+        kitty_delete_all(&self.transmitted_ids())
+    }
+
+    /// Every image id this cache has transmitted and not freed (evicted ids included: their
+    /// data stays resident until teardown). The session mirrors these into its process-global
+    /// resident-id registry so the panic hook can free them without reaching the adapter.
+    pub fn transmitted_ids(&self) -> Vec<u32> {
+        self.transmitted.iter().copied().collect()
     }
 }
 
