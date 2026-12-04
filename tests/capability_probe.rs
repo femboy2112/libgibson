@@ -8,7 +8,8 @@
 
 use gibson::capability::probe::{
     decide, parse_da1_attributes, parse_kitty_graphics_reply, parse_xtsmgraphics,
-    probe_request_bytes, GlyphTier, ProbeEvidence, ProbeReason, XtsmStatus,
+    probe_request_bytes, scan_probe_replies, GlyphTier, ProbeEvidence, ProbeReason, ProbeScan,
+    XtsmStatus,
 };
 use gibson::{Capability, TerminalCapabilities};
 
@@ -248,6 +249,116 @@ fn red_request_is_non_destructive() {
             i += 1;
         }
     }
+}
+
+// ---- the live scanner: a raw reply burst -> evidence + leftover input ----------------------
+//
+// `scan_probe_replies` is the pure half of the active probe: the live driver reads the terminal
+// into a buffer and hands it here after every read. `evidence.da1.is_some()` means the DA1
+// sentinel has arrived; `consumed` marks where post-sentinel startup input begins.
+
+#[test]
+fn scan_kitty_burst_collects_reply_and_sentinel() {
+    let mut raw = Vec::new();
+    raw.extend_from_slice(KITTY_OK);
+    raw.extend_from_slice(KITTY_DA1);
+    let scan = scan_probe_replies(&raw);
+    assert!(scan.evidence.kitty.expect("kitty reply").ok);
+    assert_eq!(scan.evidence.da1, Some(vec![62]));
+    assert!(scan.input.is_empty(), "no leftover input");
+    assert!(scan.incomplete_tail.is_empty());
+    // The scanner's evidence drives the same table the unit tests exercise.
+    let v = decide(&scan.evidence, env(KITTY_ENV));
+    assert_eq!(v.kitty_graphics.state, Capability::Supported);
+    assert_eq!(v.kitty_graphics.reason, ProbeReason::Replied);
+}
+
+#[test]
+fn scan_files_xtsmgraphics_by_item_not_arrival_order() {
+    // Colours (item 1) arrive before geometry (item 2): both are still filed correctly.
+    let mut raw = Vec::new();
+    raw.extend_from_slice(XTSM_COLORS_OK);
+    raw.extend_from_slice(XTSM_GEOMETRY_OK);
+    raw.extend_from_slice(XTERM_SIXEL_DA1);
+    let scan = scan_probe_replies(&raw);
+    assert_eq!(scan.evidence.xtsm_geometry.expect("geometry").item, 2);
+    assert_eq!(scan.evidence.xtsm_colors.expect("colours").item, 1);
+    assert!(scan.evidence.da1.expect("da1").contains(&4));
+    assert!(scan.input.is_empty());
+    assert_eq!(
+        decide(&scan.evidence, env(PLAIN_ENV)).sixel.state,
+        Capability::Supported
+    );
+}
+
+#[test]
+fn scan_forwards_input_typed_after_the_sentinel() {
+    let mut raw = Vec::new();
+    raw.extend_from_slice(KITTY_OK);
+    raw.extend_from_slice(KITTY_DA1);
+    let leftover: &[u8] = b"hi\x1b[A"; // two chars and an Up arrow, typed during startup
+    raw.extend_from_slice(leftover);
+    let scan = scan_probe_replies(&raw);
+    assert!(scan.evidence.da1.is_some());
+    assert_eq!(scan.input, leftover, "startup keystrokes preserved");
+}
+
+#[test]
+fn scan_preserves_a_key_typed_before_the_sentinel() {
+    // GOD's load-bearing invariant: a key typed during the probe, BEFORE DA1, must reach input —
+    // even one whose escape sequence is itself a complete CSI (an arrow key).
+    let mut raw = Vec::new();
+    raw.extend_from_slice(KITTY_OK);
+    raw.extend_from_slice(b"\x1b[A"); // Up arrow, typed before DA1 lands
+    raw.extend_from_slice(KITTY_DA1);
+    let scan = scan_probe_replies(&raw);
+    assert!(scan.evidence.kitty.is_some());
+    assert!(scan.evidence.da1.is_some());
+    assert_eq!(scan.input, b"\x1b[A", "a key typed before the sentinel is forwarded");
+}
+
+#[test]
+fn scan_without_a_sentinel_keeps_da1_none_and_leaves_nothing_leftover() {
+    // The kitty query is answered but DA1 has not arrived: the driver must keep reading.
+    let scan = scan_probe_replies(KITTY_OK);
+    assert!(scan.evidence.kitty.is_some());
+    assert_eq!(scan.evidence.da1, None);
+    assert!(scan.input.is_empty(), "no leftover; keep reading");
+    assert!(scan.incomplete_tail.is_empty());
+}
+
+#[test]
+fn scan_waits_on_an_incomplete_trailing_framing() {
+    // A half-arrived DA1 (missing its final `c`): no sentinel; the tail is held for more bytes.
+    let mut raw = Vec::new();
+    raw.extend_from_slice(KITTY_OK);
+    raw.extend_from_slice(b"\x1b[?62;");
+    let scan = scan_probe_replies(&raw);
+    assert!(scan.evidence.kitty.is_some());
+    assert_eq!(scan.evidence.da1, None);
+    assert_eq!(scan.incomplete_tail, b"\x1b[?62;");
+    assert!(scan.input.is_empty());
+}
+
+#[test]
+fn scan_forwards_a_stray_byte_between_replies_as_input() {
+    let mut raw = Vec::new();
+    raw.extend_from_slice(KITTY_OK);
+    raw.push(b'X'); // a bare keystroke between replies
+    raw.extend_from_slice(KITTY_DA1);
+    let scan = scan_probe_replies(&raw);
+    assert!(scan.evidence.kitty.is_some());
+    assert_eq!(scan.evidence.da1, Some(vec![62]));
+    assert_eq!(scan.input, b"X", "a stray key is forwarded, never eaten");
+}
+
+#[test]
+fn scan_empty_buffer_is_a_clean_timeout() {
+    let scan = scan_probe_replies(b"");
+    assert_eq!(scan, ProbeScan::default());
+    let v = decide(&scan.evidence, env(PLAIN_ENV));
+    assert_eq!(v.kitty_graphics.state, Capability::Unknown);
+    assert_eq!(v.kitty_graphics.reason, ProbeReason::TimedOut);
 }
 
 // ---- the decision table: sixel, kitty graphics, glyph tier ----------------------------------

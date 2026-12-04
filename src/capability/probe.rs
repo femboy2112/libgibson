@@ -211,6 +211,119 @@ pub fn probe_request_bytes() -> &'static [u8] {
     b"\x1b_Gi=31,s=1,v=1,a=q,t=d,f=24;AAAA\x1b\\\x1b[?2;1;0S\x1b[?1;1;0S\x1b[c"
 }
 
+/// The result of scanning a raw reply burst (see [`scan_probe_replies`]).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct ProbeScan {
+    /// The replies parsed out of the burst. `da1.is_some()` means the sentinel has been seen.
+    pub evidence: ProbeEvidence,
+    /// Terminal input to forward to the input layer, never drop: every byte that is not part of
+    /// one of the three recognised replies (DA1 / XTSMGRAPHICS / kitty graphics APC), in order. A
+    /// keystroke typed during the probe — including a key whose escape sequence is itself a
+    /// complete CSI, like an arrow key — lands here whether it arrives *before* the sentinel (a
+    /// stray between replies) or *after* it (everything past DA1 is appended verbatim). Another
+    /// query's stray control reply lands here too; crossterm's decoder drops those silently, so
+    /// forwarding is always safe and nothing the user typed is eaten.
+    pub input: Vec<u8>,
+    /// Bytes of an incomplete reply framing sitting at the very tail with no sentinel yet: the
+    /// driver reads more, or at the deadline forwards these as input too (so a keystroke whose
+    /// escape sequence was only half-read is not eaten). Empty once the sentinel arrives.
+    pub incomplete_tail: Vec<u8>,
+}
+
+/// The end index (exclusive) of one escape sequence beginning at `raw[start]` (`raw[start]` is
+/// `ESC`), or `None` if the sequence is not complete in `raw`. Recognises the two framings the
+/// probe can receive:
+///
+/// * CSI `ESC [ ... <final>` — ends at the first final byte in `0x40..=0x7e` (DA1's `c`,
+///   XTSMGRAPHICS's `S`);
+/// * APC `ESC _ ... ESC \` — ends at the `ST` (`ESC \`).
+///
+/// Any other `ESC`-introduced byte is not a reply framing: the caller skips the lone `ESC`.
+fn sequence_end(raw: &[u8], start: usize) -> Option<usize> {
+    match raw.get(start + 1)? {
+        b'[' => {
+            // CSI: parameter and intermediate bytes, then a final byte.
+            let mut i = start + 2;
+            while i < raw.len() {
+                if (0x40..=0x7e).contains(&raw[i]) {
+                    return Some(i + 1);
+                }
+                i += 1;
+            }
+            None
+        }
+        b'_' => {
+            // APC: scan for the ST (`ESC \`).
+            let mut i = start + 2;
+            while i + 1 < raw.len() {
+                if raw[i] == 0x1b && raw[i + 1] == b'\\' {
+                    return Some(i + 2);
+                }
+                i += 1;
+            }
+            None
+        }
+        _ => None,
+    }
+}
+
+/// Splits a raw reply burst into [`ProbeEvidence`], stopping at the DA1 sentinel.
+///
+/// Pure: no I/O. The live driver reads the terminal into a buffer and calls this after every
+/// read; `evidence.da1.is_some()` means the sentinel has arrived and reading is done. The
+/// XTSMGRAPHICS replies are filed by their item number (2 = geometry, 1 = colour registers),
+/// so their on-wire order does not matter. Bytes that are not one of the three reply framings
+/// (stray output, or a keystroke typed mid-burst) are skipped a byte at a time rather than
+/// consuming input blindly, and anything past the sentinel is reported via `consumed` for the
+/// caller to forward. A reply framing that is not yet complete in `raw` stops the scan with the
+/// sentinel still absent, so the caller keeps reading.
+pub fn scan_probe_replies(raw: &[u8]) -> ProbeScan {
+    let mut scan = ProbeScan::default();
+    let mut i = 0;
+    while i < raw.len() {
+        if raw[i] != 0x1b {
+            scan.input.push(raw[i]);
+            i += 1;
+            continue;
+        }
+        let Some(end) = sequence_end(raw, i) else {
+            // `ESC [` / `ESC _` with the framing not yet complete: hold the tail for more bytes.
+            // Any other lone `ESC` is not a reply framing (the Esc key, say): forward it.
+            if matches!(raw.get(i + 1), Some(b'[') | Some(b'_')) {
+                scan.incomplete_tail.extend_from_slice(&raw[i..]);
+                return scan;
+            }
+            scan.input.push(raw[i]);
+            i += 1;
+            continue;
+        };
+        let seq = &raw[i..end];
+        if let Some(da1) = parse_da1_attributes(seq) {
+            // The sentinel. Stop reading replies; everything after it is input to forward.
+            scan.evidence.da1 = Some(da1);
+            scan.input.extend_from_slice(&raw[end..]);
+            return scan;
+        } else if let Some(xtsm) = parse_xtsmgraphics(seq) {
+            match xtsm.item {
+                2 => scan.evidence.xtsm_geometry = Some(xtsm),
+                1 => scan.evidence.xtsm_colors = Some(xtsm),
+                _ => {}
+            }
+        } else if let Some(kitty) = parse_kitty_graphics_reply(seq) {
+            scan.evidence.kitty = Some(kitty);
+        } else {
+            // A complete sequence that is not one of our three replies: a keystroke whose escape
+            // sequence is itself a complete CSI (an arrow or function key), or another query's
+            // stray control reply. Forward it — crossterm delivers real keys and silently drops
+            // stray control replies — so a key typed before the sentinel is never eaten.
+            scan.input.extend_from_slice(seq);
+        }
+        i = end;
+    }
+    scan
+}
+
 fn verdict(state: Capability, reason: ProbeReason) -> CapabilityVerdict {
     CapabilityVerdict { state, reason }
 }
