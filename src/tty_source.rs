@@ -1300,7 +1300,11 @@ mod tests {
 
     fn write_scripted(fd: RawFd, bytes: &[u8]) {
         let n = unsafe { libc::write(fd, bytes.as_ptr().cast(), bytes.len()) };
-        assert_eq!(n, bytes.len() as isize, "short write to the scripted terminal");
+        assert_eq!(
+            n,
+            bytes.len() as isize,
+            "short write to the scripted terminal"
+        );
     }
 
     /// The probe reads a complete reply burst and, crucially, forwards a keystroke typed BEFORE
@@ -1313,7 +1317,10 @@ mod tests {
         let (evidence, seed) =
             read_probe_reply_fd(rd, Duration::from_millis(200)).expect("probe read");
         assert!(evidence.da1.is_some(), "the DA1 sentinel was seen");
-        assert!(evidence.kitty.is_some(), "the kitty graphics reply was parsed");
+        assert!(
+            evidence.kitty.is_some(),
+            "the kitty graphics reply was parsed"
+        );
         assert_eq!(
             seed, b"\x1b[A",
             "the Up arrow typed before the sentinel is forwarded, never eaten"

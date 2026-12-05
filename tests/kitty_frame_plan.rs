@@ -726,7 +726,11 @@ fn would_upload_payload_bytes_is_the_transmit_payload_then_zero_when_resident() 
     assert_eq!(cache.would_upload_payload_bytes(&a), b64(&raw(&a)).len());
     assert_eq!(cache.would_upload_payload_bytes(&a), 2048);
     cache.ensure(&a);
-    assert_eq!(cache.would_upload_payload_bytes(&a), 0, "resident: no upload");
+    assert_eq!(
+        cache.would_upload_payload_bytes(&a),
+        0,
+        "resident: no upload"
+    );
     assert_eq!(
         cache.would_upload_payload_bytes(&b),
         2048,
@@ -796,6 +800,9 @@ fn budget_defers_the_third_upload_and_the_next_frame_uploads_it() {
     plan.begin_frame();
     expect_pixels(plan.place(&mut cache, &a, 4, 3)); // resident: no budget charge
     let (id_c, _) = expect_pixels(plan.place(&mut cache, &c, 4, 3));
-    assert_eq!(id_c, ids[2], "the deferred image uploads once there is room");
+    assert_eq!(
+        id_c, ids[2],
+        "the deferred image uploads once there is room"
+    );
     assert!(plan.fallbacks().is_empty(), "nothing deferred this frame");
 }

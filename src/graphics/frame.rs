@@ -172,10 +172,7 @@ impl KittyFramePlan {
         };
         if upload_estimate != 0
             && self.frame_payload_bytes != 0
-            && self
-                .frame_payload_bytes
-                .saturating_add(upload_estimate)
-                > self.frame_budget_bytes
+            && self.frame_payload_bytes.saturating_add(upload_estimate) > self.frame_budget_bytes
         {
             return self.fall_back(BoxFallback::FrameBudget);
         }

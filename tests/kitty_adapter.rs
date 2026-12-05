@@ -324,7 +324,10 @@ fn reset_preserves_custom_cache_limits() {
     let id_salted = adapt_once_id(&mut adapter, &src);
     adapter.take_graphics();
     adapter.commit();
-    assert_ne!(id_salted, id_default, "the salt moves the id away from the default");
+    assert_ne!(
+        id_salted, id_default,
+        "the salt moves the id away from the default"
+    );
 
     adapter.reset();
     let id_after = adapt_once_id(&mut adapter, &src);

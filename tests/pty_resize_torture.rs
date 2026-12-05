@@ -13,10 +13,10 @@
 
 #![cfg(unix)]
 
-#[path = "common/pty_capture.rs"]
-mod pty_capture;
 #[path = "common/graphics_guard.rs"]
 mod graphics_guard;
+#[path = "common/pty_capture.rs"]
+mod pty_capture;
 
 use portable_pty::CommandBuilder;
 use std::time::{Duration, Instant};

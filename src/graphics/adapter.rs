@@ -173,15 +173,20 @@ fn adapt_tree(
     plan: &mut KittyFramePlan,
     report: &mut RouteReport,
 ) {
-    if node.pixel_source.is_some() {
-        // Cheap reads first (ends the `pixel_source` borrow before mutating `children`).
-        let (raster, cols, rows) = {
-            let ps = node.pixel_source.as_ref().unwrap();
-            (Arc::clone(&ps.raster), ps.cols, ps.rows)
-        };
+    // Extract everything needed from the (never-removed) `pixel_source` as owned values up front;
+    // the immutable borrow ends with the `map` (NLL), leaving `node.children` free to rewrite
+    // below. `fallback` is moved into at most one of the mutually-exclusive arms.
+    if let Some((raster, cols, rows, fallback)) = node.pixel_source.as_ref().map(|ps| {
+        (
+            Arc::clone(&ps.raster),
+            ps.cols,
+            ps.rows,
+            ps.fallback.clone(),
+        )
+    }) {
         match route {
             PixelRoute::Fallback(reason) => {
-                node.children = node.pixel_source.as_ref().unwrap().fallback.clone();
+                node.children = fallback;
                 report.boxes.push(BoxRoute::RouteFallback(reason));
             }
             PixelRoute::Pixels => match plan.place(cache, &raster, cols, rows) {
@@ -190,7 +195,7 @@ fn adapt_tree(
                     report.boxes.push(BoxRoute::Pixels { id });
                 }
                 BoxPlacement::Fallback(why) => {
-                    node.children = node.pixel_source.as_ref().unwrap().fallback.clone();
+                    node.children = fallback;
                     report.boxes.push(BoxRoute::PlanFallback(why));
                 }
             },

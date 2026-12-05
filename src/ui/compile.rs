@@ -994,7 +994,7 @@ fn lower_role<A>(
         }
         ElementKind::Viewport(x, y) => Node::viewport(*x, *y).children(children),
         ElementKind::Raw(raw) => {
-            let mut n = without_hit_tags(raw.clone());
+            let mut n = without_hit_tags((**raw).clone());
             n.children.extend(children);
             n
         }

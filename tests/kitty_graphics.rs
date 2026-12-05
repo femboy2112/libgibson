@@ -1141,12 +1141,18 @@ fn green_bounded_residency_under_churn_frees_evicted_data_and_never_globally_del
     // HARD INVARIANT (GOD): every id the cache ever referenced in an APC is one it allocated, and
     // it never emits a global delete — so a foreign producer's image is never touched by us.
     for id in referenced_ids(&all_bytes) {
-        assert!(allocated.contains(&id), "referenced a non-allocated id {id}");
+        assert!(
+            allocated.contains(&id),
+            "referenced a non-allocated id {id}"
+        );
     }
     let text = String::from_utf8_lossy(&all_bytes);
     assert!(!text.contains("d=A"), "no global free-all delete");
     assert!(!text.contains("d=a"), "no global placement delete");
-    assert!(text.contains("d=I"), "evictions actually freed data (not a vacuous pass)");
+    assert!(
+        text.contains("d=I"),
+        "evictions actually freed data (not a vacuous pass)"
+    );
 
     // Positively: a chosen foreign id the cache never allocated never appears in a delete we emit.
     let foreign = MAX_IMAGE_ID; // 0x00FF_FFFF
@@ -1155,7 +1161,10 @@ fn green_bounded_residency_under_churn_frees_evicted_data_and_never_globally_del
         "test setup: the foreign id must be unallocated"
     );
     let foreign_delete = String::from_utf8_lossy(&kitty_delete(foreign, true)).into_owned();
-    assert!(!text.contains(&foreign_delete), "never deletes a foreign id");
+    assert!(
+        !text.contains(&foreign_delete),
+        "never deletes a foreign id"
+    );
 }
 
 #[test]
