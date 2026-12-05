@@ -246,7 +246,7 @@ unchanged inputs, which means a minor release and a changelog note.
 - **KNOWN v0 LIMIT.** `BoneLengthScale` moves **no vertices**. That is accepted for the Slice-1
   synthetic skeleton only. The parametric body (M5-C) needs bone-driven vertex displacement, and
   that will be a semantics or layout change under a new prefix version (`v1`). M5-C must not treat
-  the v0 control semantics as settled.
+  the v0 control semantics as settled. See "`rev.v1` (DRAFT)" below: the limit is superseded only there.
 
 ### Resolved spec ambiguities A1–A8 (from the independent hand-bytes test; RATIFIED by ruling #70, A4 amended)
 
@@ -600,6 +600,351 @@ perpendicular axis (deterministic). It owns the joint's rotation track: apply it
 
 ---
 
+## `rev.v1` (DRAFT): coupled deformation, skinning mode and three identities
+
+**Status: DRAFT, DESIGN ONLY.** Nothing in this section is frozen. Slice 1 of the M5-C deform
+packet writes it down BEFORE any v1 code exists, so that serialization and cache identity are
+decided first and the code is built to them. The names below are proposals. The only code that
+accompanies this section is the DQS skinning path (see "Skinning mode"), which is additive to v0
+and lands in Slice 2. Nothing here was compiled.
+
+### What does not change (v0 is untouched)
+
+- `gibson.figure.rev.v0\0`, the layout above, `compile`, `BodyFamily`, `ControlEffect`, the
+  ratified resolutions A1 to A8 and the golden `rev_id` stay **bit-identical**. No v0 test, byte
+  or fixture is edited by anything in this section.
+- `BoneLengthScale` keeps its v0 meaning, including the KNOWN v0 LIMIT (it moves no vertices). That
+  limit is superseded **only in v1**, by the coupled derivation below. v0 revisions stay valid and
+  evaluable. There is no automatic upgrade, and no v0 revision is ever re-labelled as v1.
+- A v1 `rev_id` is never equal to a v0 `rev_id` of "the same body": the prefixes differ, so the
+  digests are unrelated by construction. Migration is an explicit `compile_v1` of a v1 family.
+
+### Why a new version and not an extension
+
+Coupled deformation changes what the skeleton and the inverse binds *are* (derived from the
+surface, not declared), and the skinning mode changes what the same pose means. Both change the
+bytes a revision hashes and the geometry a pose produces. Law 3 requires that to be a new
+explicitly versioned layout. Appending optional fields to v0 would either leave the new inputs
+out of `rev_id` (two different bodies with one id) or change v0 ids for unchanged inputs.
+
+### Inputs (proposed `BodyFamilyV1`)
+
+All of it is data in the family, never in the recipe:
+
+- the **neutral mesh**: positions and a triangle index buffer, as v0;
+- **per-control target deltas**: sparse morph targets as v0 (`MorphTarget`), driven by controls
+  whose only v1 effect is `MorphWeight`. `BoneLengthScale` is **not accepted in v1**
+  (`CompileErrorV1::LegacyEffect`): the skeleton changes only through the surface, so a control
+  can no longer change a bone without moving a vertex;
+- **joint-landmark vertex groups**: each joint may carry an anchor group, an ordered list of vertex
+  indices (non-empty, in range, no repeats within a group). Surface landmarks (a name plus a
+  group, used to measure a control's effect) use the same mechanism;
+- the joint list, parents, rest rotations, rest scales and v0-style landmark offsets, as v0;
+- the skin weights, as v0 (at most 4 influences, never renormalized);
+- the **skinning mode**.
+
+### Coupled derivation (compile order)
+
+Validation precedes derived data, and nothing is observable until all of it succeeds (law 1).
+After the v0 validation steps for mesh, morphs, skin and controls:
+
+1. Resolve control values (defaults, range check, no clamp) and accumulate morph weights in
+   family-declared control order, exactly as v0 (A5, A6).
+2. Shape the surface: `G = G0 + sum(w_i * delta_i)`, as v0.
+3. **Re-derive the joints from the shaped surface.** Walking joints in parent-before-child order:
+   - an anchored joint `j` has bind world position `c_j`, the centroid of its group's SHAPED
+     positions: the three sums run over the group in its declared order, in `f32`, then one
+     division by the count converted to `f32`;
+   - its derived rest local translation is `W_parent_bind^-1` applied to `c_j`, where
+     `W_parent_bind` is the already derived parent world bind matrix (a root has none);
+   - an unanchored joint keeps its declared local translation, so it rides with its parent;
+   - the rest rotation and rest scale are the declared values. **Orientation and scale are not
+     re-derived** (see Limits).
+   *Implemented in Slice 3 (UNCOMPILED until a heavy lease) as `figure::refit`:
+   `refit_skeleton(&Skeleton, &[JointAnchor], &[Vec3]) -> Result<Refit, RefitError>`, where the
+   positions are the SHAPED vertices and `Refit { skeleton, inverse_binds }`; it is not yet called
+   by `compile`. Limits `MAX_GROUP_VERTICES` 4096 and `MAX_GROUP_TOTAL` 65536 are enforced.
+   Evidence: `tests/figure_refit.rs`, mutant `ignored_refit`.*
+4. **Bone lengths follow the surface**: the length of a bone is the length of its child's derived
+   local translation. It is an output, never an input.
+5. Recompute the world bind matrices and the **inverse binds** from the derived skeleton
+   (`IB_j = (W_j at bind)^-1`, as v0). A stale or ignored derivation is the v1 form of the v0
+   mutants `ignored_skeleton_update` and `stale_bind`; each gets an equivalent v1 control.
+6. Weights, colliders and motion calibration are derived from the same shaped content in the
+   same compile. Colliders and calibration stay LATER; the contract keeps their hooks.
+7. Serialize and hash (below).
+
+The evaluation order of the `f32` code stays the v0 law: scalar, no SIMD, no `unsafe`, no fused
+multiply-add, no reassociation, sums in ascending index order. The centroid is a sum in group
+declaration order, which is part of the bytes for non-dyadic data. Bit-stability remains claimed
+on the tested platform only (x86_64).
+
+### Skinning mode
+
+```rust
+#[non_exhaustive]
+pub enum SkinningMode { Linear /* default */, DualQuat }
+```
+
+- **Linear** is the v0 behaviour: `v' = sum(w_j * (W_j * IB_j) * v)`.
+- **DualQuat** blends the rigid part of each skin matrix `M_j = W_j * IB_j` as a unit dual
+  quaternion: convert `M_j` to a unit dual quaternion, align the sign of every influence to the
+  FIRST influence in the vertex's declared order (negate when the 4-D dot product of the real
+  parts is below zero; exactly zero is not flipped), sum `w_j * dq_j` in declared order,
+  normalize by the dual-number norm, and apply to the point (rotation, then the translation read
+  from the dual part) or to the normal (rotation only). The result does not depend on the weight
+  sum, so DQS is the one place where the weights are effectively renormalized, by the blend.
+- **Scale and shear in skin matrices (decision: reject).** A dual quaternion cannot represent
+  scale or shear. When any joint that a vertex references has a skin matrix whose 3x3 block is
+  not a rotation within `RIGID_TOLERANCE` (1e-3 on `|R^T R - I|` and on `|det R - 1|`), DualQuat
+  skinning returns the typed `SkinError::NonRigid { joint }`. It never drops the scale silently
+  and never applies it "separately". Reason: a separate scale pass has to choose an order (before
+  or after the blend) and a pivot, and no choice is right for non-uniform scale in a hierarchy; a
+  silent drop would make the mode's own acceptance check pass on a body it deforms wrongly. A
+  Rigid skin matrices are the norm: every joint gives `M_j = I` at the bind pose, whatever its
+  rest scale. A pose that keeps each local scale at its rest value and rotates only joints whose
+  ancestors have uniform scale stays rigid. A non-uniformly scaled ancestor whose rotation changes
+  gives its descendants a sheared skin matrix, and that is exactly the rejected case. Squash and
+  stretch is not a v1 feature and would be a new mode.
+- **Where the mode lives.** In v1 it is a field of the revision and part of the neutral-body
+  `rev_id`, because it decides which deformation the body was validated against. For a v0
+  revision, which cannot gain a hashed field, it is an evaluation argument:
+  `evaluate_with(&PoseInput, SkinningMode)`. `evaluate` is `evaluate_with(.., Linear)` and is
+  unchanged, bit for bit.
+- **Implemented in Slice 2 (UNCOMPILED until a heavy lease).** `figure::skin::SkinningMode`
+  (`#[non_exhaustive]`, `Linear` default, `DualQuat`); `SkinWeights::skin_with(mode, ..)` and
+  `SkinWeights::skin_normals(mode, ..)`; `CharacterRevision::evaluate_with(&PoseInput, mode)`;
+  `figure::math::DualQuat` (`from_rigid`, `from_mat4`, `aligned_to`, `blend`, `try_normalize`,
+  `translation`, `transform_point`, `transform_vector`) with `RIGID_TOLERANCE` and
+  `DEGENERATE_BLEND_NORM2`; `SkinError::{NonRigid, DegenerateBlend}`. Evidence:
+  `tests/figure_dqs.rs`, `docs/evidence/m5c/` (predicted kill matrix, model, `gate_dqs.sh`).
+- A blend whose real part cancels to (near) zero is the typed `SkinError::DegenerateBlend`.
+  DQS is genuinely discontinuous where two influences are exactly 180 degrees apart (the shortest
+  path is ambiguous); alignment removes the sign ambiguity of the representation, not that one.
+
+### Canonical serialization `gibson.figure.rev.v1` (DRAFT layout)
+
+Encoding (little-endian, `f32` bit patterns with `-0.0` written as `+0.0`, `str` as `u32` length
+plus bytes, the v0 id alphabet) is exactly the v0 encoding. `body_rev_id = SHA-256(bytes)`.
+
+1. The prefix: the 21 bytes `gibson.figure.rev.v1\0`.
+2. `u8` skinning mode: `0` Linear, `1` DualQuat. Any other value is invalid.
+3. The family: `str id`, `u32 version`.
+4. The vertices (SHAPED positions) and the indices, as v0 items 3 and 4.
+5. The joints: `u32 n`; per joint, in family order: `str name`, `i32 parent`, `u8 anchored`;
+   if anchored, `u32 count` then `count x u32` vertex indices in declared order; then the DERIVED
+   rest translation (3 x `f32`), the rest rotation (xyzw) and the rest scale (3 x `f32`).
+6. The v0-style landmarks, as v0 item 6, then the surface landmarks: `u32 n`; per landmark
+   `str name`, `u32 count`, `count x u32` vertex indices. The measured points are derived from
+   hashed content and are not serialized.
+7. The inverse binds, the skin and the morphs, as v0 items 7, 8 and 9 (declared influence order,
+   declared delta order, zero deltas kept, nothing renormalized).
+
+Control values and the recipe are not serialized (as v0). Two recipes that resolve to the same
+shaped content, such as an explicit default and an omitted control, give one id.
+
+### Three identities (decided here, before extension)
+
+| Id | Meaning | Digest input | Prefix |
+|---|---|---|---|
+| neutral-body `rev_id` (`BodyRevId`) | the body and its controls | the bytes above | `gibson.figure.rev.v1\0` |
+| fit id (`FitId`) | one garment-fit computation | `BodyRevId` (32 bytes), the garment set, the fit params | `gibson.figure.fit.v1\0` |
+| presentation-cache id (`PresentationId`) | one cached look | `FitId` (32 bytes), the material and style params | `gibson.figure.presentation.v1\0` |
+
+- **Fit id input, in order.** `BodyRevId`; `u32` garment count; per garment, in the HOST-DECLARED
+  order (layering is semantic, so a reorder is a different fit): `str garment id`, then the
+  32-byte SHA-256 of the garment asset's own canonical bytes (garment content, not its name); then
+  the fit params as a versioned block: `str algorithm id`, `u32` parameter count and each
+  parameter as `str name` plus `f32` bits. The result of fitting (each `FitStatus` and the fitted
+  geometry) is a deterministic function of these inputs and is NOT hashed into the id; a golden
+  and an independent oracle pin the results (obligations below). A garment id repeated in a set is
+  an error.
+- **Presentation id input, in order.** `FitId`; `u32` material-binding count and per binding, in
+  declared order: `str slot`, `str material id`, the 32-byte SHA-256 of the material or texture
+  bytes, a `u32` count of `f32` parameters (colours, roughness, and so on) and the parameters;
+  then the style params block (hair, skin tone and other appearance values, as `str name` plus
+  `f32`). `motion_style` and any pose or performance parameter are in **none** of the three ids
+  (ruling D3 stays): the performance tape carries its own digest.
+- **Domain separation.** The prefixes differ and each begins with its own version, so a body id, a
+  fit id and a presentation id can never be confused for one another, whatever the content.
+
+**Invariants** (each becomes a test with a control that must fail; they are the acceptance rows
+"determinism + revision isolation" of the incarnate plan):
+1. `BodyRevId` depends only on the family content, the resolved controls and the skinning mode. It
+   does not depend on any garment, material, style, motion style or recipe lineage.
+2. **An outfit edit leaves the neutral `rev_id` bit-identical.** Adding, removing or reordering a
+   garment, or changing the fit params, changes `FitId` and `PresentationId`, and not `BodyRevId`.
+3. **A material or style edit leaves `BodyRevId` and `FitId` bit-identical** and changes only
+   `PresentationId`.
+4. A body edit (any control, any family content, the mode) changes `BodyRevId`, and through it
+   `FitId` and `PresentationId`. A fit result is never carried across body ids. After a body edit
+   a garment has no verdict until it is refitted, and **a garment with no verdict is not drawn**
+   (law 5, unchanged). `compile_v1` therefore returns the body only: it holds no `garment_fits`.
+   Fitting is a separate step that takes the body and returns a `FitReport { fit_id, entries }`.
+5. Caches are keyed by id equality alone. There is no time stamp, no counter and no "latest".
+
+### Limits (proposed constants; each checked before allocation; any raise needs a ruling)
+
+`MAX_GROUP_VERTICES` 4096 per group, `MAX_GROUP_TOTAL` 65536 indices across all groups,
+`MAX_GARMENTS` 64 per set, `MAX_FIT_PARAMS` 64, `MAX_MATERIAL_BINDINGS` 256, `MAX_STYLE_PARAMS`
+256. The v0 caps (`MAX_JOINTS` 256, `MAX_SKIN_VERTICES` 262144, `MAX_MORPH_TARGETS`, the morph
+delta cap, the id alphabet and length) carry over unchanged.
+
+### Out of scope for v1 and still v0-only or LATER
+
+- **v0-only:** the `BoneLengthScale` effect and its limit; `CharacterRevision` with a
+  `garment_fits` field; `rev.v0` ids; `evaluate` as the Linear default.
+- **Not re-derived in v1:** joint orientation and scale (only positions follow the surface), so a
+  large shape change can leave a bone's axis a little off its limb. Pose-space correctives,
+  colliders and motion calibration are LATER and are not hashed.
+- **Not defined here:** the garment asset layout and the fit algorithm (Lane B), the glTF or VRM
+  interchange, and any cross-architecture identity claim.
+- **Verification obligations when v1 lands** (not met by this draft): a golden `body_rev_id` by an
+  independent numpy replication, a hand-derived bytes test written from this text by a separate
+  author, an f64 oracle for the derived joints and inverse binds, and mutation controls
+  `ignored_refit` (the derivation is skipped) and `stale_fit` (a verdict reused across body ids),
+  each killed by a non-golden assertion.
+
+### rev.v1 asset input format (`gibson.figure.asset.v1`) and the studio compile (SLICE 4, DRAFT)
+
+*Implemented in Slice 4 (UNCOMPILED until a heavy lease) as `figure::studio` (`src/figure/studio.rs`):
+`RecipeV1`, `AssetSet`, `compile(&RecipeV1, &AssetSet) -> Result<Compiled, CompileError>`,
+`Compiled::pose_vertices(&TapeFrame)`. Evidence: `tests/figure_studio.rs` (synthetic fixture
+`tests/fixtures/figure_studio`, written by `tools/figure_assets/convert_to_gibson.py fixture`),
+mutants `ignore_skeleton_update_v1`, `ignore_surface_update`, `stale_fit`,
+`docs/evidence/m5c/KILL_MATRIX_STUDIO_PREDICTED.md`, `gate_studio.sh`, and the independent f64
+`docs/evidence/m5c/oracle_shape.py`. It follows the sections above where they are decided and
+records here every place where the data forced a choice. v0 is untouched.*
+
+**Files.** `convert_to_gibson.py convert` turns the `figure-asset/1` export into `index.txt`
+(`format`, `body <file> <sha256>`, `part <id> <kind> <file> <sha256>`), `body.gfa` and
+`part.<id>.gfa`. All integers little-endian, `str` = `u32` length + UTF-8, `f32` = IEEE bits. The
+file sha256s are verified on load. The converter is a pure function of the export bytes.
+
+`body.gfa`: prefix `gibson.figure.asset.body.v1\0`; `str` asset id; `u32` version; `u8` grounded;
+`u32` n_vertices (the full index space, helpers included); `u32` n_body (indices below it are the
+body, skinned and in triangles; the rest are helper vertices); the neutral positions; the triangle
+indices (body vertices only); the joints (`str` name, `i32` parent, declared rest translation in
+the parent frame, rest rotation xyzw in the parent frame, rest scale, the anchor group as `u32`
+count + indices); the skin of the n_body vertices (`u8` count 1..4, then `u32` joint + `f32` weight,
+descending, zero weights dropped, as exported: top 4); the controls (`str` name, `f32` min, max,
+default, then a negative and a positive sparse delta list `u32` vertex + 3 `f32`); the surface
+landmark groups (`str` name, `u32` count, indices).
+
+`part.<id>.gfa` (a garment, hair, eyes, brows, lashes, teeth, skirt): prefix
+`gibson.figure.asset.part.v1\0`; `str` id and kind; the neutral fit (reference); the triangles;
+per vertex a binding `u32 v0, v1, v2`, `f32 w0, w1, w2`, `f32 ox, oy, oz`; the offset spec (0 or 3
+entries: a constant, or a pair `a, b, axis, ref`); per vertex a skin entry (transferred from the
+bound body vertices by the export); the body vertices hidden under the part.
+
+**Decisions the data forced (each is a deviation from, or an addition to, the text above).**
+
+1. **Bipolar controls.** A control value `c` lies in `[min, max]` (the export: `[-1, 1]`, default
+   0) and applies `|c| * delta[side(c)]`, the positive side for `c > 0`, the negative for `c < 0`,
+   neither for 0. The two sides are two morph targets (`<name>.neg`, `<name>.pos`) per control,
+   both hashed (v0 item 9), so the effect is still `MorphWeight`; the weights are `|c|` and 0. A
+   value outside the domain is NOT clamped: it scales the side linearly and compile reports
+   `Diagnostic::ControlOutOfDomain`. The geometry check is a finite surface and a successful refit.
+2. **Garment binding is the MakeHuman `.mhclo` rule, not an offset along an interpolated normal.**
+   Most garments of the real asset bind to HELPER vertices (no triangles, hence no normals), and
+   the offset is scaled per axis by the distance between two body vertices. Fit:
+   `w0 P[v0] + w1 P[v1] + w2 P[v2] + (ox sx, oy sy, oz sz)`, `s_k` a constant or
+   `|P[a][axis] - P[b][axis]| / ref`, `P` the SHAPED positions in the full index space, `f32` left
+   to right. This is exactly what the export's Blender-side fit does, so the two can be compared.
+   Garments are skinned by the export's own per-vertex weights (copied from the bound body
+   vertices), so they follow the pose; hair is fitted the same way but has no verdict.
+3. **Ground lift.** The export's controls are translation-free and the shaped body is re-grounded
+   (`oracle_shaped.json`). When the asset says `grounded`, compile adds `-min z (body vertices)` to
+   every vertex (helpers included) AFTER shaping and BEFORE the refit, so the lowest body vertex is at
+   `z = 0` and the skeleton is derived from the lifted surface. On the real asset this reproduces
+   Blender's `oracle.shaped_positions` to 1.2e-7 m (`oracle_shape.py --blender-oracle`).
+4. **Body id additions.** `BodyRevId` hashes, in the contract's layout (the v1 prefix, the mode byte,
+   the family `str id` + `u32 version`), also the 32-byte sha256 of the body file straight after the
+   version ("neutral asset sha", docs/design/m5c-studio-api.md section 2), then the SHAPED positions
+   of all vertices (helpers included), the indices, the joints (with the anchor group and the DERIVED
+   rest translation), zero v0-style landmarks, the surface landmark groups, the inverse binds, the
+   skin of the body vertices, the morph targets (both sides of every control) and, last, the two
+   footwear floats (heel height, toe pitch). The footwear is hashed because the studio API puts it
+   in the body id; it has no geometric effect in v1.
+5. **Fit id.** As specified: the body id, `u32` garment count, per garment `str id` + the sha256 of
+   the garment FILE, then `str "gibson.fit.vertex-normal-penetration.v2"`, `u32 2`, the parameters
+   `tolerance_m` and `adapt_depth_m` (`str` name + `f32`). The verdict and the geometry are not
+   hashed.
+6. **Presentation id.** The fit id, then in order: the material bindings (`str` slot, `str` material
+   id, the 32-byte texture sha, `u32 10`, albedo x3, roughness, metalness, then an emissive block of
+   a 1.0/0.0 flag, colour x3, intensity), the garments' slot bindings (`u32` garment count; per
+   garment `str` id, `u32` count, pairs of `str`), the hair (`u8` present, `str` style id and the
+   32-byte sha of the hair file if present, then the colour x3 always), the attachments (`u32` count;
+   per attachment `str` id, `u8` anchor kind 0 landmark / 1 bone, `str` anchor, `u8` emissive flag and
+   colour x3), then the style parameters (`u32` count; `str` name + `f32`), the last of which is always
+   `lower_face_covered` (1.0 or 0.0). `motion_style` and the provenance passthrough are in none of the
+   three ids (the studio API lists "style" under the presentation id; this text and ruling D3 say
+   the motion style is in none, and the code follows this text).
+7. **FitStatus.** `figure::studio::FitStatus` is `Fitted`, `NeedsAdaptation(FitReason)` or
+   `Rejected(FitReason)` (a different type from `figure::revision::FitStatus`, whose v0 enum stays
+   as it is). The measure: the body's area-weighted vertex normals of the SHAPED triangles; for
+   each garment vertex the nearest body vertex (ties to the lowest index) and the signed distance
+   along that normal; negative is inside. The body vertices a garment hides (`delete_verts`,
+   carried by the part format) are masked out of ITS measure: a garment vertex whose nearest body
+   vertex is hidden is skipped (algorithm id `...penetration.v2`; v1 measured them and read a tight suit as
+   penetrating at the neutral body). A body vertex it does not hide still counts, so a bulge outside
+   the delete set rejects the garment. Body triangles that use a hidden vertex of a drawn garment are
+   dropped from the drawable body mesh. `penetrating` counts the vertices deeper than
+   `tolerance_m` (default 0.002), `max_depth_m` is the deepest. None penetrating: `Fitted`. The
+   deepest at most `adapt_depth_m` (default 0.01): `NeedsAdaptation`. Deeper: `Rejected`. Only
+   `Fitted` garments are in `Compiled::drawable_garments()` and in `pose_vertices`; every verdict is
+   in `Compiled::fit_status()`, and each undrawn garment has a `Diagnostic::GarmentNotDrawn`. The
+   thresholds are NOT calibrated: on the real asset at the neutral body the oracle reports 157 of
+   2197 `female_casualsuit01` vertices deeper than 2 mm (deepest 9.7 mm). They are fit parameters and
+   change the fit id.
+
+   **Garment adaptation (opt-in, `FitParamsV1::adaptation = Some(AdaptationV1)`; default `None`
+   changes nothing, the fit id above is bit-identical).** After the fit and before the verdict above,
+   each garment is adapted: every garment vertex whose signed distance to its nearest unmasked body
+   vertex along that vertex's normal is below `clearance_m` (default 0.002; penetrating or merely
+   closer) is pushed out along that normal to `clearance_m`; the displacement field is then smoothed
+   for `smooth_iterations` (default 2, at most 16) Jacobi passes (a vertex takes the mean of its own
+   and its triangle neighbours' displacement; ascending order, `f32`), restricted to the pushed
+   vertices and their 1-ring, re-asserting the clearance on that region after every pass.
+   Vertices outside the region are bit-identical. The SAME check and verdict (same `tolerance_m`,
+   same `adapt_depth_m`) then run on the adapted positions. If any vertex is displaced by more than
+   `max_displacement_m` (default 0.02) the adaptation is refused: the unadapted positions and the
+   unadapted verdict stand and `Diagnostic::GarmentAdaptationRefused` is reported; an applied
+   adaptation reports `Diagnostic::GarmentAdapted`, and `GarmentFitReport::adaptation` carries the
+   statistics (pushed, moved, maximum displacement, applied). When enabled the fit id hashes
+   `str "gibson.fit.vertex-normal-penetration.v2+adapt.v1"`, `u32 5`, the two parameters above and
+   then `adapt_clearance_m`, `adapt_max_displacement_m` (`f32`) and `adapt_smooth_iterations`
+   (`u32`). Mutation control `no_adapt` skips the step.
+8. **Pose input.** `TapeFrame { root_t: Vec3, locals: Vec<Transform> }`: one local transform per
+   joint in skeleton order, REPLACING the rest locals (the tape's `local_t3`, `local_r4`, `local_s3`),
+   plus a translation of the whole figure after skinning (`root_t3`). It is a studio-local type; the
+   tape module owns the file format.
+9. **Orientation is carried.** The asset's per-bone world rotations come from the export's
+   `rest_matrix`; the converter stores the local rotation `conj(q_parent_world) * q_world` and
+   the declared local translation `R_parent^T (head - head_parent)`. Compile re-derives only the
+   translations (the Limits section above).
+10. **Body and fit in one call.** Invariant 4 above says `compile_v1` returns the body only and
+    fitting is a separate step. `studio::compile` is the studio's one entry point and does both, in
+    that order, but the two never share state: the body id is computed before any garment is read, the
+    fit is a pure function of the shaped body and the garment set, and the three ids are returned
+    separately. A host that wants the split can call `compile` with an empty garment list.
+11. **Normals, drawable meshes, single-control edits, tapes.** `pose_vertices` also returns posed unit
+    normals (the skin transform's rotation; DQS: the blended rotation) for the body, each drawn
+    garment and the hair. `rest_render_meshes()` and `render_meshes(&TapeFrame)` give
+    `RenderMesh { id, role, positions, normals, triangles, slot_per_triangle }` for the body, every
+    `Fitted` garment and the hair, with the hidden body triangles dropped; a triangle's slot indexes
+    `MATERIAL_SLOTS` (body and hair `base`, a garment the slot of its first slot binding).
+    `Compiled::with_control(name, value)` equals a full `compile` of the edited recipe bit for bit
+    (it re-runs the same pipeline on the shared `Arc<AssetSet>`; no intermediate is reused yet).
+    `TapeReader::new(header_json, bin)` validates a `gibson.figure.tape.v1` once (format, the four
+    channel names, size, `bin_sha256`); `TapeFrame::from_tape_bytes` and `Compiled::tape_frame` read a
+    frame, the latter mapping the tape's joints to the rig by name and refusing a tape made for another
+    `body_rev_id`.
+12. **Motion style is in none of the ids, on purpose** (coordinator ruling: a deliberate deviation from
+    docs/design/m5c-studio-api.md section 2, whose "style" row is to be read as appearance style).
+
+---
+
 ## Placement and release
 
 - Everything is new types in a new feature-gated experimental module, so it is additive under
@@ -607,3 +952,35 @@ perpendicular axis (deterministic). It owns the joint's rotation track: apply it
 - No existing all-public struct or exhaustive enum gains a field or variant.
 - No C ABI change.
 - Release timing is the coordinator's decision.
+
+---
+
+## Body family layer (`figure::family`, EXPERIMENTAL, DRAFT)
+
+A generic authored-body layer beside the v0 `compile` path (it shares no state with it and does
+not change `rev.v0`). No character data lives in libgibson: families are authored elsewhere and
+handed in as a `FamilySpec`; tests use a synthetic stacked-ellipse mannequin only.
+
+- **Origin and identity.** A `BodyFamily` is an authored neutral surface with fixed topology
+  plus region-scoped controls (id, min/max/default, sparse per-side deltas, optional mirror
+  partner), combo correctives keyed on a control pair, region locks and a vertex mirror map.
+  `FamilyId` is the SHA-256 of all of it (name, revision, origin, controls ...); `OriginId`
+  hashes the origin alone. Two different authored origins never share an id.
+- **Evaluation.** `P = origin + sum |c|*delta[c][side] + sum |ca|*|cb|*corrective`, declared
+  order, no clamp. Same law as the studio asset controls (`{name}.neg/.pos` morphs weighted by
+  `|c|`). Locked vertices are bit-identical to the origin. `BodyRevId` hashes family id plus
+  shaped positions, so a no-op edit has the same revision.
+- **Authoring refusals** (typed errors): control touches a locked vertex; delta outside the
+  control's region (wrong-region morph); control with no effect (ignored parameter) or a
+  reachable side with no effect; bad vertices/duplicates/non-finite; non-involutive mirror map;
+  mirror partners that are not mirror images. `REQUIRED_CONTROLS` is the schema check for the
+  18 required controls (ribcage w/d, bust x4, waist w/d, pelvis, hip flare, glute x2, thigh
+  upper/lower, shoulder, upper arm, calf, posture). `coupling` flags near-duplicate controls.
+- **Rebind.** `BodyFamily::rebind(shaped, RigSpec)` derives from the SHAPED surface: joint
+  bind positions (mean of each anchor ring), inverse binds, one capsule per bone from its
+  dominantly bound vertices, compliant-region tags (centroid, radius, half-extents, dominant
+  joint); skin weights carry over unchanged. The `BoundRig` is stamped with the `BodyRevId`;
+  every accessor and `skin_positions` refuses a different body revision
+  (`RebindError::StaleSkeleton`), and `verify` re-derives to catch edited contents.
+- **Not done here:** wiring into studio asset loading (`studio.rs`), garment fit, qualification
+  of stand/turn/walk/sit/reach/settle. Tests: `tests/figure_family.rs`.
