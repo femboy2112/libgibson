@@ -437,6 +437,11 @@ pub struct TerminalSession {
     /// bounded under churn. It only ever retracts ids *this* session registered, so another
     /// owner's image in the registry is never dropped by us.
     graphics_registered: std::collections::BTreeSet<u32>,
+    /// Whether the active graphics probe has already been attempted this session. The probe is a
+    /// one-shot startup handshake: `enter_interactive` runs on every poll (to recover raw mode),
+    /// and a non-answering terminal leaves `kitty_graphics` `Unknown` (the safe cells floor), so
+    /// without this latch the probe would re-fire — and re-read input — on every poll.
+    graphics_probe_attempted: bool,
 }
 
 impl TerminalSession {
@@ -510,6 +515,7 @@ impl TerminalSession {
             restore_attempted: false,
             graphics: crate::graphics::adapter::TerminalGraphicsAdapter::new(),
             graphics_registered: std::collections::BTreeSet::new(),
+            graphics_probe_attempted: false,
         };
 
         drop(output_lock);
@@ -568,6 +574,7 @@ impl TerminalSession {
             restore_attempted: false,
             graphics: crate::graphics::adapter::TerminalGraphicsAdapter::new(),
             graphics_registered: std::collections::BTreeSet::new(),
+            graphics_probe_attempted: false,
         }
     }
 
@@ -809,7 +816,8 @@ impl TerminalSession {
         // into the input source, so it never eats input. It only ever extends detection
         // (`Unknown` → resolved), never turning an env-set capability off.
         #[cfg(unix)]
-        if self.capabilities.kitty_graphics == Capability::Unknown {
+        if self.capabilities.kitty_graphics == Capability::Unknown && !self.graphics_probe_attempted
+        {
             self.run_graphics_probe();
         }
 
@@ -823,6 +831,9 @@ impl TerminalSession {
     #[cfg(unix)]
     fn run_graphics_probe(&mut self) {
         use crate::capability::probe::{decide, probe_request_bytes};
+        // One-shot: a single handshake per session, whatever its outcome. Latched before the
+        // early returns below so a terminal that never answers is not re-probed on every poll.
+        self.graphics_probe_attempted = true;
         // The reply is read from the same descriptor identity the event loop uses; without a
         // latched terminal source there is nothing to read from, so skip.
         let Some(stdin_is_terminal) = crate::input::probe_terminal_source() else {
