@@ -122,9 +122,16 @@ fn upload(id: u32, r: &RgbaRaster) -> Vec<u8> {
     .into_bytes()
 }
 
-/// Lowercase delete: placements go, the data stays.
+/// Lowercase delete (`d=i`): placements go, the data stays — a resize/replacement of an image
+/// that is still resident.
 fn delete_keep(id: u32) -> Vec<u8> {
     format!("\x1b_Ga=d,d=i,i={id},q=2\x1b\\").into_bytes()
+}
+
+/// Uppercase delete (`d=I`): placements AND data go — a residency-cap eviction, which under
+/// Option B frees the image because the cache will never reuse it (a re-show re-uploads).
+fn delete_free(id: u32) -> Vec<u8> {
+    format!("\x1b_Ga=d,d=I,i={id},q=2\x1b\\").into_bytes()
 }
 
 fn place_virtual(id: u32, cols: u16, rows: u16) -> Vec<u8> {
@@ -401,13 +408,13 @@ fn red_eviction_by_the_residency_cap_precedes_the_new_upload() {
     plan.commit();
 
     let (placed, bytes2) = one_box_frame(&mut plan, &mut cache, &b, 4, 3);
-    let mut expected = delete_keep(ia);
+    let mut expected = delete_free(ia);
     expected.extend(upload(ib, &b));
     expected.extend(place_virtual(ib, 4, 3));
     assert_eq!(
         bytes2,
         expected,
-        "evict a (d=i), upload b, place b, got {:?}",
+        "evict a (d=I), upload b, place b, got {:?}",
         String::from_utf8_lossy(&bytes2)
     );
     let (got_id, _) = expect_pixels(placed);
@@ -430,7 +437,7 @@ fn red_reshown_evicted_image_is_uploaded_and_placed_again_at_the_same_size() {
     plan.commit();
 
     let (_, bytes) = one_box_frame(&mut plan, &mut cache, &a, 4, 3);
-    let mut expected = delete_keep(ib);
+    let mut expected = delete_free(ib);
     expected.extend(upload(ia, &a));
     expected.extend(place_virtual(ia, 4, 3));
     assert_eq!(bytes, expected, "evict b, upload a, place a");
@@ -496,7 +503,7 @@ fn outstanding_eviction() -> (KittyFramePlan, ImageCache, [RgbaRaster; 4], [u32;
     plan.commit();
 
     let (placed, bytes) = one_box_frame(&mut plan, &mut cache, &poses[2], 4, 3);
-    let mut expected = delete_keep(ids[0]);
+    let mut expected = delete_free(ids[0]);
     expected.extend(upload(ids[2], &poses[2]));
     expected.extend(place_virtual(ids[2], 4, 3));
     assert_eq!(bytes, expected, "evict A for C");
@@ -520,7 +527,7 @@ fn red_a_box_needing_a_second_eviction_while_one_is_outstanding_is_refused() {
     assert_eq!(plan.fallbacks(), &[BoxFallback::Refused]);
     assert_eq!(
         bytes,
-        delete_keep(ids[0]),
+        delete_free(ids[0]),
         "no upload for D; only the owed delete of A goes out again, got {:?}",
         String::from_utf8_lossy(&bytes)
     );
@@ -535,12 +542,12 @@ fn red_normal_eviction_resumes_once_the_owed_delete_is_confirmed() {
         plan.place(&mut cache, &poses[3], 4, 3),
         BoxPlacement::Fallback(BoxFallback::Refused)
     );
-    assert_eq!(plan.end_frame(), delete_keep(ids[0]));
+    assert_eq!(plan.end_frame(), delete_free(ids[0]));
     plan.commit();
 
     // B is now the least recently shown of {B, C}.
     let (placed, bytes) = one_box_frame(&mut plan, &mut cache, &poses[3], 4, 3);
-    let mut expected = delete_keep(ids[1]);
+    let mut expected = delete_free(ids[1]);
     expected.extend(upload(ids[3], &poses[3]));
     expected.extend(place_virtual(ids[3], 4, 3));
     assert_eq!(bytes, expected, "evict B for D");
@@ -567,7 +574,7 @@ fn red_second_eviction_in_one_frame_is_refused() {
     );
     let bytes = plan.end_frame();
     assert_eq!(plan.fallbacks(), &[BoxFallback::Refused]);
-    let mut expected = delete_keep(ids[0]);
+    let mut expected = delete_free(ids[0]);
     expected.extend(upload(ids[1], &b));
     expected.extend(place_virtual(ids[1], 4, 3));
     assert_eq!(bytes, expected, "evict a, upload b, place b; nothing for c");

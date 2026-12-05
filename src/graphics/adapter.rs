@@ -51,11 +51,20 @@ impl RouteReport {
 /// The terminal's graphics adapter: a standalone owner of the kitty frame plan and image
 /// cache, driven once per frame by the renderer. Not part of `Renderer` or `Context`
 /// (section 16 ruling 5); a session holds one.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 #[non_exhaustive]
 pub struct TerminalGraphicsAdapter {
+    limits: CacheLimits,
     cache: ImageCache,
     plan: KittyFramePlan,
+}
+
+impl Default for TerminalGraphicsAdapter {
+    /// Same as [`new`](Self::new): default cache limits, budgeted frame plan — so no caller gets
+    /// a silently unbudgeted adapter.
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl TerminalGraphicsAdapter {
@@ -66,9 +75,11 @@ impl TerminalGraphicsAdapter {
     /// An adapter whose image cache uses `limits` (residency cap, per-upload cap, per-frame
     /// upload budget, salt). The frame plan is budgeted from `limits.max_frame_bytes`, so the
     /// live route defers a box that would push a frame's uploads past the budget to a later
-    /// frame (see [`BoxFallback::FrameBudget`](super::frame::BoxFallback::FrameBudget)).
+    /// frame (see [`BoxFallback::FrameBudget`](super::frame::BoxFallback::FrameBudget)). The
+    /// limits are retained so [`reset`](Self::reset) rebuilds the cache with them, not defaults.
     pub fn with_cache_limits(limits: CacheLimits) -> Self {
         Self {
+            limits,
             cache: ImageCache::with_limits(limits),
             plan: KittyFramePlan::with_budget(limits.max_frame_bytes),
         }
@@ -123,7 +134,7 @@ impl TerminalGraphicsAdapter {
     /// recovery bytes; see [`teardown_bytes`](Self::teardown_bytes).
     pub fn reset(&mut self) {
         self.plan.reset();
-        self.cache = ImageCache::default();
+        self.cache = ImageCache::with_limits(self.limits);
     }
 
     /// Free-delete bytes for every image id this adapter ever transmitted, for teardown

@@ -598,7 +598,7 @@ fn green_default_resident_cap_is_16() {
 
 #[test]
 #[allow(clippy::field_reassign_with_default)] // CacheLimits is #[non_exhaustive]
-fn green_resident_cap_evicts_least_recently_shown_with_lowercase_delete() {
+fn green_resident_cap_evicts_least_recently_shown_and_frees_its_data() {
     let mut limits = CacheLimits::default();
     limits.max_resident_images = 2;
     let mut cache = ImageCache::with_limits(limits);
@@ -610,23 +610,25 @@ fn green_resident_cap_evicts_least_recently_shown_with_lowercase_delete() {
     assert!(none.is_none(), "a hit never evicts and sends nothing");
 
     let (ic, up_c) = cache.ensure(&c);
-    let mut expected = kitty_delete(ib, false);
+    let mut expected = kitty_delete(ib, true);
     expected.extend(expected_single_chunk_upload(ic, &c));
     assert_eq!(
         up_c.expect("new pixels upload"),
         expected,
-        "evict b (least recently shown) with d=i, then transmit c"
+        "evict b (least recently shown) with d=I (free its data), then transmit c"
     );
 
-    // b was evicted: showing it again uploads again (and evicts a, now the oldest).
+    // b was evicted and its data freed: showing it again uploads again (and evicts a, now the
+    // oldest). Option B loses nothing — the cache never reused evicted data anyway.
     let (ib2, up_b) = cache.ensure(&b);
     assert_eq!(ib2, ib, "same pixels, same id");
-    let mut expected = kitty_delete(ia, false);
+    let mut expected = kitty_delete(ia, true);
     expected.extend(expected_single_chunk_upload(ib2, &b));
     assert_eq!(up_b.expect("re-upload after eviction"), expected);
 
-    // Teardown frees (uppercase) every id ever transmitted, evicted ones included.
-    let ids: Vec<u32> = [ia, ib, ic]
+    // Teardown frees only the ids still resident ({b, c}); a and the first b were already freed
+    // at eviction (d=I) and dropped from the transmitted set, so they are never re-freed.
+    let ids: Vec<u32> = [ib, ic]
         .into_iter()
         .collect::<BTreeSet<u32>>()
         .into_iter()
@@ -1063,4 +1065,129 @@ fn guard_gate_unknown_never_enables_pixels_and_the_environment_never_upgrades() 
             );
         }
     }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Bounded residency under churn — #475 audit gap 2, Option B (free-on-evict). Also the HARD
+// invariant: the cache only ever deletes ids IT transmitted, one id at a time (d=I / d=i),
+// NEVER a global delete (d=A / d=a) — so another producer's image on the terminal is untouched.
+// ---------------------------------------------------------------------------------------------
+
+#[allow(clippy::field_reassign_with_default)] // CacheLimits is #[non_exhaustive]
+fn resident_cap(n: usize) -> CacheLimits {
+    let mut l = CacheLimits::default();
+    l.max_resident_images = n;
+    l
+}
+
+/// A unique 2x2 image for index `n`: its pixels encode `n`, so every `n` is distinct content and
+/// gets its own content id.
+fn distinct_image(n: u32) -> RgbaRaster {
+    let b = n.to_le_bytes();
+    let px = [
+        b[0], b[1], b[2], 255, b[3], 7, 11, 255, 13, b[0], b[1], 255, b[2], b[3], 17, 255,
+    ];
+    RgbaRaster::from_rgba_bytes(2, 2, 8, &px).expect("valid 2x2 image")
+}
+
+/// Every `,i=<id>` key that appears in `bytes` (the comma prefix never occurs inside a base64
+/// payload, so this picks out exactly the image-id keys of the upload / delete / place APCs).
+fn referenced_ids(bytes: &[u8]) -> BTreeSet<u32> {
+    let s = String::from_utf8_lossy(bytes);
+    let mut ids = BTreeSet::new();
+    let mut rest = s.as_ref();
+    while let Some(pos) = rest.find(",i=") {
+        rest = &rest[pos + 3..];
+        let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+        if let Ok(id) = digits.parse::<u32>() {
+            ids.insert(id);
+        }
+    }
+    ids
+}
+
+#[test]
+fn green_bounded_residency_under_churn_frees_evicted_data_and_never_globally_deletes() {
+    let mut cache = ImageCache::with_limits(resident_cap(4));
+    let mut allocated: BTreeSet<u32> = BTreeSet::new();
+    let mut all_bytes: Vec<u8> = Vec::new();
+
+    for n in 0..200u32 {
+        let (id, up) = cache.ensure(&distinct_image(n));
+        assert_ne!(id, 0, "a 16-byte image is well under the upload cap");
+        allocated.insert(id);
+        if let Some(bytes) = up {
+            all_bytes.extend_from_slice(&bytes);
+        }
+        // The resident/transmitted set never exceeds the cap, however many distinct images churn
+        // through — it does not grow with history (gap 2 bound).
+        assert!(
+            cache.transmitted_ids().len() <= 4,
+            "transmitted set bounded at the cap, not growing with history (n={n})"
+        );
+    }
+
+    // Terminal-data bound: teardown frees only the <= cap ids still resident, not all 200.
+    let resident = cache.transmitted_ids();
+    assert!(resident.len() <= 4, "at most the cap resident at the end");
+    let teardown = cache.teardown_bytes();
+    assert_eq!(
+        referenced_ids(&teardown),
+        resident.iter().copied().collect::<BTreeSet<u32>>(),
+        "teardown frees exactly the still-resident ids, nothing historical"
+    );
+    all_bytes.extend_from_slice(&teardown);
+
+    // HARD INVARIANT (GOD): every id the cache ever referenced in an APC is one it allocated, and
+    // it never emits a global delete — so a foreign producer's image is never touched by us.
+    for id in referenced_ids(&all_bytes) {
+        assert!(allocated.contains(&id), "referenced a non-allocated id {id}");
+    }
+    let text = String::from_utf8_lossy(&all_bytes);
+    assert!(!text.contains("d=A"), "no global free-all delete");
+    assert!(!text.contains("d=a"), "no global placement delete");
+    assert!(text.contains("d=I"), "evictions actually freed data (not a vacuous pass)");
+
+    // Positively: a chosen foreign id the cache never allocated never appears in a delete we emit.
+    let foreign = MAX_IMAGE_ID; // 0x00FF_FFFF
+    assert!(
+        !allocated.contains(&foreign),
+        "test setup: the foreign id must be unallocated"
+    );
+    let foreign_delete = String::from_utf8_lossy(&kitty_delete(foreign, true)).into_owned();
+    assert!(!text.contains(&foreign_delete), "never deletes a foreign id");
+}
+
+#[test]
+fn green_bounded_residency_holds_under_forced_id_collisions() {
+    // constant_hash folds everything to one hash, forcing linear-probe id allocation; the bound
+    // and the owned-ids invariant must still hold through the collisions.
+    let mut cache = ImageCache::with_hasher_for_tests(resident_cap(4), constant_hash);
+    let mut allocated: BTreeSet<u32> = BTreeSet::new();
+    let mut all_bytes: Vec<u8> = Vec::new();
+
+    for n in 0..50u32 {
+        let (id, up) = cache.ensure(&distinct_image(n));
+        assert_ne!(id, 0);
+        allocated.insert(id);
+        if let Some(b) = up {
+            all_bytes.extend_from_slice(&b);
+        }
+        assert!(
+            cache.transmitted_ids().len() <= 4,
+            "bounded under collisions (n={n})"
+        );
+    }
+    all_bytes.extend_from_slice(&cache.teardown_bytes());
+    for id in referenced_ids(&all_bytes) {
+        assert!(
+            allocated.contains(&id),
+            "collision path referenced a non-allocated id {id}"
+        );
+    }
+    let text = String::from_utf8_lossy(&all_bytes);
+    assert!(
+        !text.contains("d=A") && !text.contains("d=a"),
+        "never a global delete, even under collisions"
+    );
 }

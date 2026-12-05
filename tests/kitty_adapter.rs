@@ -289,3 +289,47 @@ fn frame_budget_defers_the_second_distinct_upload_on_the_live_route() {
         .count();
     assert_eq!(uploads, 1, "only the admitted box uploaded");
 }
+
+#[allow(clippy::field_reassign_with_default)] // CacheLimits is #[non_exhaustive]
+fn limits_with_salt(salt: u64) -> CacheLimits {
+    let mut l = CacheLimits::default();
+    l.salt = Some(salt);
+    l
+}
+
+fn adapt_once_id(adapter: &mut TerminalGraphicsAdapter, src: &Arc<RgbaRaster>) -> u32 {
+    let mut compiled = compile_pixel_tree(src);
+    let report = adapter.adapt(
+        &mut compiled.node,
+        Capability::Supported,
+        ColorDepth::TrueColor,
+        false,
+        |_| None,
+    );
+    match report.boxes[0] {
+        BoxRoute::Pixels { id } => id,
+        other => panic!("expected pixels, got {other:?}"),
+    }
+}
+
+/// adapter.reset() (torn-write / screen-switch recovery) must rebuild the image cache with the
+/// adapter's OWN limits, not defaults — otherwise a custom salt/cap is silently dropped. Observed
+/// through the salt, which moves the content id.
+#[test]
+fn reset_preserves_custom_cache_limits() {
+    let src = sprite();
+    let id_default = adapt_once_id(&mut TerminalGraphicsAdapter::new(), &src);
+
+    let mut adapter = TerminalGraphicsAdapter::with_cache_limits(limits_with_salt(0xBEEF));
+    let id_salted = adapt_once_id(&mut adapter, &src);
+    adapter.take_graphics();
+    adapter.commit();
+    assert_ne!(id_salted, id_default, "the salt moves the id away from the default");
+
+    adapter.reset();
+    let id_after = adapt_once_id(&mut adapter, &src);
+    assert_eq!(
+        id_after, id_salted,
+        "reset rebuilt the cache with the custom limits, not defaults"
+    );
+}

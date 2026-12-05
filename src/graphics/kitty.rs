@@ -241,8 +241,10 @@ pub struct ImageCache {
     limits: CacheLimits,
     hasher: fn(&RgbaRaster) -> u64,
     entries: BTreeMap<u32, Entry>,
-    /// Every id this cache ever transmitted (including evicted ones: `d=i` keeps their data),
-    /// so teardown frees them all.
+    /// Ids this cache has transmitted and not yet freed. Eviction frees an image's data (`d=I`,
+    /// Option B) and drops it from here, so this set — and teardown — stay bounded by
+    /// `max_resident_images` under churn. `forget` keeps an id here (its data may be on the
+    /// terminal even though its residency is unconfirmed), so teardown still frees it.
     transmitted: BTreeSet<u32>,
     tick: u64,
 }
@@ -325,7 +327,14 @@ impl ImageCache {
                 .map(|(&id, _)| id);
             let Some(victim) = victim else { break };
             self.entries.remove(&victim);
-            out.extend(kitty_delete(victim, false));
+            // Option B (bounded residency, #475 audit gap 2): the cache drops the evicted image's
+            // content, so it can never reuse the data on the terminal — a re-show re-uploads.
+            // Freeing the data now (`d=I`) instead of keeping it (`d=i`) bounds the terminal's
+            // image memory, this `transmitted` set and the session's resident registry to
+            // `max_resident_images` under churn. We free ONLY an id this cache transmitted, one id
+            // at a time, never a global delete — so another producer's image is never touched.
+            self.transmitted.remove(&victim);
+            out.extend(kitty_delete(victim, true));
         }
         let mut id = fold_to_id(hash);
         while self.entries.contains_key(&id) {
@@ -415,15 +424,16 @@ impl ImageCache {
         bytes.div_ceil(3) * 4
     }
 
-    /// Bytes that free (`d=I`) every image this cache transmitted, evicted ones included (see
-    /// [`kitty_delete_all`]).
+    /// Bytes that free (`d=I`) every image still transmitted-and-unfreed by this cache (eviction
+    /// already freed the rest, per Option B). See [`kitty_delete_all`].
     pub fn teardown_bytes(&self) -> Vec<u8> {
         kitty_delete_all(&self.transmitted_ids())
     }
 
-    /// Every image id this cache has transmitted and not freed (evicted ids included: their
-    /// data stays resident until teardown). The session mirrors these into its process-global
-    /// resident-id registry so the panic hook can free them without reaching the adapter.
+    /// Every image id this cache has transmitted and not yet freed. Eviction frees the image's
+    /// data (`d=I`) and drops it from this set, so it is bounded by `max_resident_images` under
+    /// churn (plus any `forget`-retained ids). The session reconciles these into its process-
+    /// global resident-id registry so the panic hook can free them without reaching the adapter.
     pub fn transmitted_ids(&self) -> Vec<u32> {
         self.transmitted.iter().copied().collect()
     }

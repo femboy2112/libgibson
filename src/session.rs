@@ -153,6 +153,26 @@ fn note_resident_images(ids: &[u32]) {
         .extend(ids.iter().copied());
 }
 
+/// Reconciles this session's slice of the resident-id registry (design section 8, bounded
+/// residency). `prev` is what the session registered at its last commit; `now` is the ids
+/// resident after this one. Newly resident ids are added; ids the session had registered that
+/// are no longer resident (evicted and freed with `d=I`) are retracted. It retracts ONLY ids
+/// present in `prev` — ids this session registered — so an image another owner put in the
+/// process-global registry is never removed by us. This keeps the registry bounded by the live
+/// sessions' resident sets instead of growing with every distinct image ever shown.
+fn reconcile_resident_images(prev: &BTreeSet<u32>, now: &[u32]) {
+    note_resident_images(now); // add the now-resident ids (the registry's only growth path)
+    let now_set: BTreeSet<u32> = now.iter().copied().collect();
+    let retract: Vec<u32> = prev.difference(&now_set).copied().collect();
+    if retract.is_empty() {
+        return;
+    }
+    let mut guard = RESIDENT_IMAGE_IDS.lock().unwrap_or_else(|p| p.into_inner());
+    for id in retract {
+        guard.remove(&id);
+    }
+}
+
 /// Drains the resident-id registry for the orderly restore path (a blocking lock: restore is not
 /// in a panic context). Returns the ids to free, leaving the registry empty.
 fn take_resident_images() -> Vec<u32> {
@@ -404,6 +424,12 @@ pub struct TerminalSession {
     /// `docs/graphics`). Driven by the renderer each frame; inert until a frame carries a
     /// pixel-image box and `capabilities.kitty_graphics` is `Supported`.
     graphics: crate::graphics::adapter::TerminalGraphicsAdapter,
+    /// The image ids this session last contributed to the process-global [`RESIDENT_IMAGE_IDS`].
+    /// On each commit the session reconciles its slice (adds the newly resident, retracts the ids
+    /// it registered that are no longer resident — evicted and freed), so the registry stays
+    /// bounded under churn. It only ever retracts ids *this* session registered, so another
+    /// owner's image in the registry is never dropped by us.
+    graphics_registered: std::collections::BTreeSet<u32>,
 }
 
 impl TerminalSession {
@@ -476,6 +502,7 @@ impl TerminalSession {
             owns_lease,
             restore_attempted: false,
             graphics: crate::graphics::adapter::TerminalGraphicsAdapter::new(),
+            graphics_registered: std::collections::BTreeSet::new(),
         };
 
         drop(output_lock);
@@ -533,6 +560,7 @@ impl TerminalSession {
             owns_lease: false,
             restore_attempted: false,
             graphics: crate::graphics::adapter::TerminalGraphicsAdapter::new(),
+            graphics_registered: std::collections::BTreeSet::new(),
         }
     }
 
@@ -588,13 +616,18 @@ impl TerminalSession {
     /// free them on an abnormal exit (design section 8).
     pub(crate) fn commit_graphics(&mut self) {
         self.graphics.commit();
-        note_resident_images(&self.graphics.resident_image_ids());
+        let now = self.graphics.resident_image_ids();
+        reconcile_resident_images(&self.graphics_registered, &now);
+        self.graphics_registered = now.into_iter().collect();
     }
 
     /// Forgets graphics residency after a torn/uncertain write: the next frame re-uploads. The
-    /// registry keeps the prior ids so restore/panic still free whatever the tear left on screen.
+    /// process-global registry keeps the prior ids so restore/panic still free whatever the tear
+    /// left on screen; but the session drops them from its own reconciled slice, so the next
+    /// commit does not retract those uncertain ids (they stay registered until teardown drains).
     pub(crate) fn reset_graphics(&mut self) {
         self.graphics.reset();
+        self.graphics_registered.clear();
     }
 
     /// Convenience: override color depth while keeping other capabilities.
@@ -2270,6 +2303,27 @@ mod kitty_teardown_tests {
         assert!(
             take_resident_images().is_empty(),
             "take drains it: a second drain frees nothing"
+        );
+    }
+
+    #[test]
+    fn reconcile_retracts_our_evicted_ids_but_never_a_foreign_one() {
+        let _g = lock();
+        drain_registry();
+        // A different producer (not us) has an image resident: it is in the process-global
+        // registry but was never in any slice this session registered.
+        note_resident_images(&[0xF0_0000]);
+        // We register {10, 20}, then commit a frame where 10 was evicted (and freed) and 30
+        // appeared. Our reconcile must retract 10, keep 20, add 30 — and leave the foreign id.
+        reconcile_resident_images(&BTreeSet::new(), &[10, 20]);
+        let prev: BTreeSet<u32> = [10, 20].into_iter().collect();
+        reconcile_resident_images(&prev, &[20, 30]);
+        let mut ids = take_resident_images();
+        ids.sort_unstable();
+        assert_eq!(
+            ids,
+            vec![20, 30, 0xF0_0000],
+            "retracted our evicted 10; kept 20, added 30; never touched the foreign id"
         );
     }
 
