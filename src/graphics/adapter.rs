@@ -75,7 +75,7 @@ impl TerminalGraphicsAdapter {
     /// An adapter whose image cache uses `limits` (residency cap, per-upload cap, per-frame
     /// upload budget, salt). The frame plan is budgeted from `limits.max_frame_bytes`, so the
     /// live route defers a box that would push a frame's uploads past the budget to a later
-    /// frame (see [`BoxFallback::FrameBudget`](super::frame::BoxFallback::FrameBudget)). The
+    /// frame (see [`BoxFallback::FrameBudget`]). The
     /// limits are retained so [`reset`](Self::reset) rebuilds the cache with them, not defaults.
     pub fn with_cache_limits(limits: CacheLimits) -> Self {
         Self {
