@@ -241,8 +241,10 @@ pub struct ImageCache {
     limits: CacheLimits,
     hasher: fn(&RgbaRaster) -> u64,
     entries: BTreeMap<u32, Entry>,
-    /// Every id this cache ever transmitted (including evicted ones: `d=i` keeps their data),
-    /// so teardown frees them all.
+    /// Ids this cache has transmitted and not yet freed. Eviction frees an image's data (`d=I`,
+    /// Option B) and drops it from here, so this set — and teardown — stay bounded by
+    /// `max_resident_images` under churn. `forget` keeps an id here (its data may be on the
+    /// terminal even though its residency is unconfirmed), so teardown still frees it.
     transmitted: BTreeSet<u32>,
     tick: u64,
 }
@@ -325,7 +327,14 @@ impl ImageCache {
                 .map(|(&id, _)| id);
             let Some(victim) = victim else { break };
             self.entries.remove(&victim);
-            out.extend(kitty_delete(victim, false));
+            // Option B (bounded residency, #475 audit gap 2): the cache drops the evicted image's
+            // content, so it can never reuse the data on the terminal — a re-show re-uploads.
+            // Freeing the data now (`d=I`) instead of keeping it (`d=i`) bounds the terminal's
+            // image memory, this `transmitted` set and the session's resident registry to
+            // `max_resident_images` under churn. We free ONLY an id this cache transmitted, one id
+            // at a time, never a global delete — so another producer's image is never touched.
+            self.transmitted.remove(&victim);
+            out.extend(kitty_delete(victim, true));
         }
         let mut id = fold_to_id(hash);
         while self.entries.contains_key(&id) {
@@ -387,11 +396,46 @@ impl ImageCache {
         self.entries.len() >= self.limits.max_resident_images.max(1)
     }
 
-    /// Bytes that free (`d=I`) every image this cache transmitted, evicted ones included (see
-    /// [`kitty_delete_all`]).
+    /// **EXPERIMENTAL** (v0.9 kitty frame plan; not covered by the stability promise).
+    ///
+    /// The base64 payload bytes a fresh [`ensure`](Self::ensure) of `raster` would transmit, or
+    /// `0` when nothing would be uploaded: the content is already resident (a hit uploads
+    /// nothing), or it would be refused (empty or over `max_upload_bytes`). This is the unit
+    /// [`CacheLimits::max_frame_bytes`] budgets: `ceil(width * height * 4 / 3) * 4`, the sum of
+    /// every transmit chunk's payload (chunk framing and the id/size keys are not counted). Pure:
+    /// it mutates nothing, not even the recency tick. The frame plan sums it across a frame and
+    /// peeks before `ensure`, so a box deferred over budget leaves the cache untouched (the same
+    /// discipline as [`would_evict`](Self::would_evict)).
+    pub fn would_upload_payload_bytes(&self, raster: &RgbaRaster) -> usize {
+        let bytes = usize::from(raster.width())
+            .saturating_mul(usize::from(raster.height()))
+            .saturating_mul(4);
+        if bytes == 0 || bytes > self.limits.max_upload_bytes {
+            return 0;
+        }
+        let hash = self.keyed_hash(raster);
+        if self
+            .entries
+            .values()
+            .any(|e| e.hash == hash && e.raster == *raster)
+        {
+            return 0;
+        }
+        bytes.div_ceil(3) * 4
+    }
+
+    /// Bytes that free (`d=I`) every image still transmitted-and-unfreed by this cache (eviction
+    /// already freed the rest, per Option B). See [`kitty_delete_all`].
     pub fn teardown_bytes(&self) -> Vec<u8> {
-        let ids: Vec<u32> = self.transmitted.iter().copied().collect();
-        kitty_delete_all(&ids)
+        kitty_delete_all(&self.transmitted_ids())
+    }
+
+    /// Every image id this cache has transmitted and not yet freed. Eviction frees the image's
+    /// data (`d=I`) and drops it from this set, so it is bounded by `max_resident_images` under
+    /// churn (plus any `forget`-retained ids). The session reconciles these into its process-
+    /// global resident-id registry so the panic hook can free them without reaching the adapter.
+    pub fn transmitted_ids(&self) -> Vec<u32> {
+        self.transmitted.iter().copied().collect()
     }
 }
 

@@ -1,4 +1,5 @@
 use crate::capability::{Capability, ColorDepth, TerminalCapabilities};
+use crate::graphics::kitty::kitty_delete_all;
 #[cfg(not(unix))]
 use crossterm::terminal::{disable_raw_mode, enable_raw_mode};
 use crossterm::{
@@ -10,6 +11,7 @@ use crossterm::{
     execute,
     terminal::{EnterAlternateScreen, LeaveAlternateScreen},
 };
+use std::collections::BTreeSet;
 use std::io::{self, stdout, IsTerminal, Write};
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex, Weak};
@@ -130,6 +132,70 @@ static OWNER_THREAD: Mutex<Option<ThreadId>> = Mutex::new(None);
 // A weak reference cannot keep a relinquished session's descriptor alive. The hook upgrades it
 // only for the duration of its cleanup; neither this mutex nor OWNER_THREAD is held across I/O.
 static OWNER_OUTPUT: Mutex<Weak<SessionEndpoint>> = Mutex::new(Weak::new());
+
+/// Kitty image ids that may be resident on the terminal, process-global so the panic hook can
+/// free them without reaching the session's graphics adapter (design section 8). Fed on every
+/// successful graphics commit; drained (take) by whichever of the panic hook or [`restore`] runs
+/// first, so neither double-frees and an orderly close leaves nothing behind. Superset-safe: it
+/// still holds ids transmitted before a torn-write `reset_graphics`, and freeing an id kitty has
+/// already dropped is a harmless no-op.
+static RESIDENT_IMAGE_IDS: Mutex<BTreeSet<u32>> = Mutex::new(BTreeSet::new());
+
+/// Records ids now resident on the terminal. A no-op for the empty slice, so a session that
+/// never drew pixels never touches the lock.
+fn note_resident_images(ids: &[u32]) {
+    if ids.is_empty() {
+        return;
+    }
+    RESIDENT_IMAGE_IDS
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .extend(ids.iter().copied());
+}
+
+/// Reconciles this session's slice of the resident-id registry (design section 8, bounded
+/// residency). `prev` is what the session registered at its last commit; `now` is the ids
+/// resident after this one. Newly resident ids are added; ids the session had registered that
+/// are no longer resident (evicted and freed with `d=I`) are retracted. It retracts ONLY ids
+/// present in `prev` — ids this session registered — so an image another owner put in the
+/// process-global registry is never removed by us. This keeps the registry bounded by the live
+/// sessions' resident sets instead of growing with every distinct image ever shown.
+fn reconcile_resident_images(prev: &BTreeSet<u32>, now: &[u32]) {
+    note_resident_images(now); // add the now-resident ids (the registry's only growth path)
+    let now_set: BTreeSet<u32> = now.iter().copied().collect();
+    let retract: Vec<u32> = prev.difference(&now_set).copied().collect();
+    if retract.is_empty() {
+        return;
+    }
+    let mut guard = RESIDENT_IMAGE_IDS.lock().unwrap_or_else(|p| p.into_inner());
+    for id in retract {
+        guard.remove(&id);
+    }
+}
+
+/// Drains the resident-id registry for the orderly restore path (a blocking lock: restore is not
+/// in a panic context). Returns the ids to free, leaving the registry empty.
+fn take_resident_images() -> Vec<u32> {
+    let mut guard = RESIDENT_IMAGE_IDS.lock().unwrap_or_else(|p| p.into_inner());
+    std::mem::take(&mut *guard).into_iter().collect()
+}
+
+/// Drains the resident-id registry for the panic hook: `try_lock`, so a contended (or poisoned
+/// mid-write) lock skips image cleanup rather than risk the hook stalling during unwinding. The
+/// orderly `restore` that runs if the panic is caught will free whatever this pass left.
+fn take_resident_images_best_effort() -> Vec<u32> {
+    match RESIDENT_IMAGE_IDS.try_lock() {
+        Ok(mut guard) => std::mem::take(&mut *guard).into_iter().collect(),
+        Err(_) => Vec::new(),
+    }
+}
+
+/// The active capability probe's deadline: a terminal that has not replied within this is treated
+/// as not answering, so the capability stays `Unknown` and the route falls back to cells. 200 ms
+/// (GOD, #475) is the max budget — it favours a slow or remote terminal over startup latency,
+/// because the safe floor ("no pixels") is never wrong, only less capable.
+#[cfg(unix)]
+const GRAPHICS_PROBE_BUDGET: std::time::Duration = std::time::Duration::from_millis(200);
 
 /// One captured output destination, shared only within a managed session's lifetime.
 /// On Unix this owns a duplicated kernel descriptor, not an fd-number identity guess.
@@ -360,6 +426,22 @@ pub struct TerminalSession {
     /// was *attempted* once — not that it succeeded: a restore that returns
     /// `Err` still latches this and still releases the lease (issue #11, B2).
     restore_attempted: bool,
+    /// The terminal graphics adapter: owns the kitty frame plan and image cache and makes
+    /// the per-frame pixel-vs-cell decision on the lowered frame (kitty graphics route,
+    /// `docs/graphics`). Driven by the renderer each frame; inert until a frame carries a
+    /// pixel-image box and `capabilities.kitty_graphics` is `Supported`.
+    graphics: crate::graphics::adapter::TerminalGraphicsAdapter,
+    /// The image ids this session last contributed to the process-global [`RESIDENT_IMAGE_IDS`].
+    /// On each commit the session reconciles its slice (adds the newly resident, retracts the ids
+    /// it registered that are no longer resident — evicted and freed), so the registry stays
+    /// bounded under churn. It only ever retracts ids *this* session registered, so another
+    /// owner's image in the registry is never dropped by us.
+    graphics_registered: std::collections::BTreeSet<u32>,
+    /// Whether the active graphics probe has already been attempted this session. The probe is a
+    /// one-shot startup handshake: `enter_interactive` runs on every poll (to recover raw mode),
+    /// and a non-answering terminal leaves `kitty_graphics` `Unknown` (the safe cells floor), so
+    /// without this latch the probe would re-fire — and re-read input — on every poll.
+    graphics_probe_attempted: bool,
 }
 
 impl TerminalSession {
@@ -431,6 +513,9 @@ impl TerminalSession {
             capabilities: TerminalCapabilities::detect_from_env(),
             owns_lease,
             restore_attempted: false,
+            graphics: crate::graphics::adapter::TerminalGraphicsAdapter::new(),
+            graphics_registered: std::collections::BTreeSet::new(),
+            graphics_probe_attempted: false,
         };
 
         drop(output_lock);
@@ -487,6 +572,9 @@ impl TerminalSession {
             // terminal ops, so it never takes the lease and never restores one.
             owns_lease: false,
             restore_attempted: false,
+            graphics: crate::graphics::adapter::TerminalGraphicsAdapter::new(),
+            graphics_registered: std::collections::BTreeSet::new(),
+            graphics_probe_attempted: false,
         }
     }
 
@@ -504,6 +592,56 @@ impl TerminalSession {
     /// Convenience: current color depth.
     pub fn color_depth(&self) -> ColorDepth {
         self.capabilities.color_depth
+    }
+
+    /// Runs the terminal graphics adapter on this frame's lowered tree (kitty graphics
+    /// route), BEFORE layout: each pixel-image box is routed to kitty placeholder cells or
+    /// left as the cell fallback, from the live capability, colour depth and environment.
+    /// Returns the per-frame route report. The renderer calls this, then
+    /// [`take_graphics`](Self::take_graphics), then [`commit_graphics`](Self::commit_graphics)
+    /// once the write succeeds. `force` is the application's tmux-passthrough opt-in.
+    pub(crate) fn adapt_graphics(
+        &mut self,
+        root: &mut crate::Node,
+        force: bool,
+    ) -> crate::graphics::adapter::RouteReport {
+        let cap = self.capabilities.kitty_graphics;
+        let depth = self.capabilities.color_depth;
+        // A headless session is a virtual terminal with no meaningful process env for the
+        // multiplexer/ssh policy, so its route decision is deterministic (empty env). A real
+        // session reads the live env, re-checked each frame (design section 9 rule 2).
+        if self.headless {
+            self.graphics.adapt(root, cap, depth, force, |_| None)
+        } else {
+            self.graphics
+                .adapt(root, cap, depth, force, |k| std::env::var(k).ok())
+        }
+    }
+
+    /// This frame's queued graphics bytes, to write before the cell bytes in the same
+    /// transaction. Empty unless a pixel box changed this frame.
+    pub(crate) fn take_graphics(&mut self) -> Vec<u8> {
+        self.graphics.take_graphics()
+    }
+
+    /// Confirms the frame's graphics write succeeded: its uploads are now resident and its
+    /// placements recorded. Call after a successful commit. Mirrors the now-resident image ids
+    /// into the process-global registry so the panic hook (which cannot reach this adapter) can
+    /// free them on an abnormal exit (design section 8).
+    pub(crate) fn commit_graphics(&mut self) {
+        self.graphics.commit();
+        let now = self.graphics.resident_image_ids();
+        reconcile_resident_images(&self.graphics_registered, &now);
+        self.graphics_registered = now.into_iter().collect();
+    }
+
+    /// Forgets graphics residency after a torn/uncertain write: the next frame re-uploads. The
+    /// process-global registry keeps the prior ids so restore/panic still free whatever the tear
+    /// left on screen; but the session drops them from its own reconciled slice, so the next
+    /// commit does not retract those uncertain ids (they stay registered until teardown drains).
+    pub(crate) fn reset_graphics(&mut self) {
+        self.graphics.reset();
+        self.graphics_registered.clear();
     }
 
     /// Convenience: override color depth while keeping other capabilities.
@@ -586,6 +724,14 @@ impl TerminalSession {
                             PANIC_MOUSE_CAPTURE_INVALIDATED.store(true, Ordering::SeqCst);
                             let _ = execute!(out, DisableMouseCapture);
                         }
+                        // Free resident kitty images before leaving the alternate screen, so a
+                        // panic doesn't strand pictures on the user's main screen (section 8).
+                        // `try_lock` (best-effort): never stall the hook during unwinding; a
+                        // caught panic's `restore` frees whatever this left.
+                        let resident_images = take_resident_images_best_effort();
+                        if !resident_images.is_empty() {
+                            let _ = out.write_all(&kitty_delete_all(&resident_images));
+                        }
                         let _ = execute!(out, Show, LeaveAlternateScreen, DisableBracketedPaste);
                         let _ = out.write_all(b"\x1b[0m\x1b[?2026l\x1b[?7h\x1b[?25h\r\n");
                         let _ = out.flush();
@@ -663,7 +809,55 @@ impl TerminalSession {
 
         self.enable_bracketed_paste_on(&mut self.output_writer())?;
 
+        // Active capability probe (kitty active-probe slice, #475), progressive and non-blocking:
+        // fold in the verdict first if a probe armed earlier has since resolved (its reply — or its
+        // deadline — reached the one event-loop input reader), then arm a fresh probe when the
+        // environment left kitty-graphics unsettled. The probe NEVER blocks here and NEVER reads a
+        // second descriptor, so first paint is not gated and the first keystrokes are not eaten;
+        // detection simply upgrades `Unknown` → resolved a frame or two later, then pixels follow.
+        #[cfg(unix)]
+        {
+            if let Some(evidence) = crate::tty_source::take_graphics_probe_result() {
+                use crate::capability::probe::decide;
+                let verdict = decide(&evidence, |k| std::env::var(k).ok());
+                self.capabilities = self.capabilities.with_probe(&verdict);
+            }
+            if self.capabilities.kitty_graphics == Capability::Unknown
+                && !self.graphics_probe_attempted
+            {
+                self.run_graphics_probe();
+            }
+        }
+
         Ok(())
+    }
+
+    /// Writes the capability-probe request and arms the input reader's fold to read the reply
+    /// (kitty active-probe slice). It does NOT read or block here: the one event-loop reader folds
+    /// the reply out of the normal input stream — forwarding any keystroke typed during the probe
+    /// straight through, so input is never eaten and first paint is never gated — and
+    /// [`enter_interactive`](Self::enter_interactive) folds the resolved verdict into `capabilities`
+    /// on a later entry. Best-effort: a write error or a non-answering terminal simply leaves the
+    /// capability `Unknown` → cells. It only extends detection, never turning an env-set value off.
+    #[cfg(unix)]
+    fn run_graphics_probe(&mut self) {
+        use crate::capability::probe::probe_request_bytes;
+        // One-shot: a single handshake per session, whatever its outcome. Latched before the early
+        // returns below so a terminal that never answers is not re-armed on every poll.
+        self.graphics_probe_attempted = true;
+        // The reply is read by the one event-loop input reader (the capability-probe fold), from
+        // the descriptor identity that loop uses; without a latched terminal source there is
+        // nothing to read from, so skip.
+        if crate::input::probe_terminal_source().is_none() {
+            return;
+        }
+        {
+            let mut out = self.output_writer();
+            if out.write_all(probe_request_bytes()).is_err() || out.flush().is_err() {
+                return;
+            }
+        }
+        crate::tty_source::arm_graphics_probe(GRAPHICS_PROBE_BUDGET);
     }
 
     /// Takes the owner-thread panic hook's screen notice (#328). On `true` the hook has shown the
@@ -1226,6 +1420,15 @@ impl TerminalSession {
         }
 
         record(self.disable_bracketed_paste_on(&mut out));
+
+        // Free any resident kitty images BEFORE leaving the alternate screen, so no picture
+        // outlives the session on the user's main screen (design section 8). Draining the
+        // shared registry (take) means a panic hook that already freed leaves nothing to
+        // repeat, and an orderly close leaves the registry empty for the next lease.
+        let resident_images = take_resident_images();
+        if !resident_images.is_empty() {
+            record(out.write_all(&kitty_delete_all(&resident_images)));
+        }
 
         if self.alt_screen_active {
             record(execute!(out, LeaveAlternateScreen));
@@ -2099,5 +2302,192 @@ mod focus_retry_tests {
             .set_focus_reporting_with_writer(false, &mut duplicate_disable)
             .unwrap();
         assert!(duplicate_disable.is_empty());
+    }
+}
+
+#[cfg(all(test, unix))]
+mod kitty_teardown_tests {
+    //! W4 (design section 8): resident kitty images are freed on teardown. The process-global
+    //! resident-id registry is fed on a successful graphics commit and drained (take) by
+    //! `restore` / the panic hook, so no picture outlives the session on the user's main screen.
+    use super::*;
+    use crate::capability::Capability;
+    use crate::node::{NodeKind, PixelSource};
+    use crate::raster::RgbaRaster;
+    use crate::Node;
+
+    /// The registry is one process-global; serialize the tests that read/clear it so parallel
+    /// execution can't interleave two drains.
+    fn lock() -> std::sync::MutexGuard<'static, ()> {
+        static L: Mutex<()> = Mutex::new(());
+        L.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    fn drain_registry() {
+        let _ = take_resident_images();
+    }
+
+    fn empty_box() -> Node {
+        Node::new(NodeKind::Box {
+            border: None,
+            border_style: Default::default(),
+            background: None,
+        })
+    }
+
+    fn pixel_node() -> Node {
+        let (w, h) = (64u16, 48u16);
+        let px = vec![[10u8, 200, 30, 255]; usize::from(w) * usize::from(h)];
+        let raster = Arc::new(RgbaRaster::from_pixels(w, h, px).expect("valid raster"));
+        let mut n = empty_box();
+        n.pixel_source = Some(PixelSource {
+            raster,
+            cols: 40,
+            rows: 12,
+            fallback: vec![empty_box()],
+        });
+        n
+    }
+
+    #[test]
+    fn registry_note_take_is_dedup_and_drains() {
+        let _g = lock();
+        drain_registry();
+        note_resident_images(&[7, 3, 7]); // with a duplicate
+        note_resident_images(&[3, 9]); // overlapping a prior note
+        let mut ids = take_resident_images();
+        ids.sort_unstable();
+        assert_eq!(
+            ids,
+            vec![3, 7, 9],
+            "the registry is the deduped union of every note"
+        );
+        assert!(
+            take_resident_images().is_empty(),
+            "take drains it: a second drain frees nothing"
+        );
+    }
+
+    #[test]
+    fn reconcile_retracts_our_evicted_ids_but_never_a_foreign_one() {
+        let _g = lock();
+        drain_registry();
+        // A different producer (not us) has an image resident: it is in the process-global
+        // registry but was never in any slice this session registered.
+        note_resident_images(&[0xF0_0000]);
+        // We register {10, 20}, then commit a frame where 10 was evicted (and freed) and 30
+        // appeared. Our reconcile must retract 10, keep 20, add 30 — and leave the foreign id.
+        reconcile_resident_images(&BTreeSet::new(), &[10, 20]);
+        let prev: BTreeSet<u32> = [10, 20].into_iter().collect();
+        reconcile_resident_images(&prev, &[20, 30]);
+        let mut ids = take_resident_images();
+        ids.sort_unstable();
+        assert_eq!(
+            ids,
+            vec![20, 30, 0xF0_0000],
+            "retracted our evicted 10; kept 20, added 30; never touched the foreign id"
+        );
+    }
+
+    #[test]
+    fn an_empty_note_never_touches_the_registry() {
+        let _g = lock();
+        drain_registry();
+        note_resident_images(&[]);
+        assert!(
+            take_resident_images().is_empty(),
+            "a session that drew no pixels leaves the registry empty"
+        );
+    }
+
+    #[test]
+    fn commit_graphics_feeds_the_registry() {
+        let _g = lock();
+        drain_registry();
+        let mut s = TerminalSession::headless(80, 24);
+        let mut caps = s.capabilities(); // true-color
+        caps.kitty_graphics = Capability::Supported;
+        s.set_capabilities(caps);
+
+        let mut node = pixel_node();
+        let report = s.adapt_graphics(&mut node, false);
+        assert!(
+            report.any_pixels(),
+            "a Supported true-color headless session (empty env) routes to pixels"
+        );
+        assert!(
+            !s.take_graphics().is_empty(),
+            "the pixel frame queued graphics bytes"
+        );
+        s.commit_graphics();
+
+        let ids = take_resident_images();
+        assert_eq!(ids.len(), 1, "exactly the one placed image is now resident");
+        drain_registry();
+    }
+
+    #[test]
+    fn restore_frees_resident_images_before_leaving_alt_screen() {
+        // restore mutates the process-global lease, so run it in an isolated child whose graphics
+        // output is captured to a temp file we read back (mirrors the mouse-notice test).
+        const CHILD: &str = "GIBSON_KITTY_TEARDOWN_CHILD";
+        const OUT: &str = "GIBSON_KITTY_TEARDOWN_OUT";
+        if std::env::var_os(CHILD).is_some() {
+            let path = std::env::var_os(OUT).expect("child needs the output path");
+            let file = std::fs::OpenOptions::new()
+                .write(true)
+                .open(&path)
+                .expect("open capture file");
+            let mut owner = TerminalSession::headless(80, 24);
+            owner.headless = false;
+            owner.is_tty = true;
+            owner.owns_lease = true;
+            owner.alt_screen_active = true;
+            owner.output_endpoint = Some(Arc::new(SessionEndpoint { file }));
+            TERMINAL_LEASE.store(LEASE_OWNED, Ordering::SeqCst);
+            set_owner_thread(Some(std::thread::current().id()));
+            note_resident_images(&[42]);
+            owner.restore().unwrap();
+            assert!(
+                take_resident_images().is_empty(),
+                "restore drained the registry so nothing double-frees"
+            );
+            return;
+        }
+
+        let path =
+            std::env::temp_dir().join(format!("gibson-kitty-teardown-{}.bin", std::process::id()));
+        std::fs::write(&path, b"").unwrap();
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "session::kitty_teardown_tests::restore_frees_resident_images_before_leaving_alt_screen",
+                "--nocapture",
+            ])
+            .env(CHILD, "1")
+            .env(OUT, &path)
+            .output()
+            .unwrap();
+        let wire = std::fs::read(&path).unwrap_or_default();
+        let _ = std::fs::remove_file(&path);
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let del = kitty_delete_all(&[42]);
+        let leave = b"\x1b[?1049l"; // LeaveAlternateScreen
+        let dpos = wire
+            .windows(del.len())
+            .position(|w| w == del)
+            .expect("restore must free resident image 42");
+        let lpos = wire
+            .windows(leave.len())
+            .position(|w| w == leave)
+            .expect("restore must leave the alternate screen");
+        assert!(
+            dpos < lpos,
+            "the image free must precede leaving the alternate screen (section 8)"
+        );
     }
 }

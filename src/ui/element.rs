@@ -112,7 +112,9 @@ pub(crate) enum ElementKind {
     Toast(String),
     ToastLane,
     Viewport(i32, i32),
-    Raw(Node),
+    // Boxed: a bare `Node` (which carries an optional pixel source) makes this the largest
+    // variant by far; boxing keeps `ElementKind` small (clippy::large_enum_variant).
+    Raw(Box<Node>),
     Presented(Arc<dyn Fn(&PresentationCx) -> Node>),
 }
 
@@ -792,7 +794,7 @@ pub fn viewport<A>(x: i32, y: i32) -> Element<A> {
 /// an existing compiled tree interactive through a Scene transform, retain that
 /// same `Compiled` and its sidecars rather than re-importing its node here.
 pub fn raw<A>(node: Node) -> Element<A> {
-    Element::new(ElementKind::Raw(node))
+    Element::new(ElementKind::Raw(Box::new(node)))
 }
 /// A custom ordinary node constructed during current-frame presentation.
 ///

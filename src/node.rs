@@ -205,6 +205,33 @@ pub enum NodeKind {
     },
 }
 
+/// A full-resolution straight-alpha image source carried on a lowered node, next
+/// to the fitted cells the fallback path paints (v0.9 kitty graphics route,
+/// `docs/design/v0.9-kitty-graphics-route.md` section 12). Set only by
+/// [`crate::ui::element::pixel_image`]'s lowering; `None` on every other node.
+///
+/// Like [`Node::tag`] it is **pure data: it never affects layout or paint**, so a
+/// build without a pixel-capable terminal is byte-identical to the cell path. The
+/// terminal adapter reads it on the lowered frame to decide, per box, whether to
+/// paint kitty placeholder cells (pixels) or leave the fitted cells (fallback);
+/// `cols`/`rows` are the box the fallback reserved, so the two share one layout.
+#[derive(Debug, Clone)]
+pub struct PixelSource {
+    /// The caller's straight-alpha source, shared so cloning a node is cheap.
+    pub raster: Arc<crate::raster::RgbaRaster>,
+    /// The fallback box width in cells (the pixel placement uses the same box).
+    pub cols: u16,
+    /// The fallback box height in cells.
+    pub rows: u16,
+    /// The fitted cell children the cell path lowered: the fallback rendering the adapter
+    /// restores when this frame's route is not pixels. Kept here (not just as the node's live
+    /// children) so the decision is re-derived every frame — a terminal may render the same
+    /// persistent tree many times and the route can change (a colour-depth drop, say), and the
+    /// adapter must be able to swap back to cells (design section 9 rule 2) without the source
+    /// tree being recompiled.
+    pub fallback: Vec<Node>,
+}
+
 /// A node in the declarative UI render tree.
 #[derive(Debug, Clone)]
 pub struct Node {
@@ -224,6 +251,12 @@ pub struct Node {
     /// through `Clone`/transform/wrap so the painted rect and the semantic key
     /// finally meet in one place (`Compiled::hit_map`).
     pub tag: Option<u32>,
+    /// A pixel-image source kept beside this node's fitted cells, for the terminal
+    /// adapter to route to kitty pixels or leave as the cell fallback. `None` for
+    /// the overwhelming majority of nodes. Pure data: never affects layout or
+    /// paint, and rides through `Clone`/transform/wrap like [`Self::tag`]. See
+    /// [`PixelSource`].
+    pub pixel_source: Option<PixelSource>,
 }
 
 impl Node {
@@ -235,6 +268,7 @@ impl Node {
             computed_rect: Rect::default(),
             surface_fx: Vec::new(),
             tag: None,
+            pixel_source: None,
         }
     }
 

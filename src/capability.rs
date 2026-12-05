@@ -119,7 +119,7 @@ impl TerminalCapabilities {
             return Self::mono();
         }
 
-        let color_depth = if colorterm.eq_ignore_ascii_case("truecolor")
+        let env_color_depth = if colorterm.eq_ignore_ascii_case("truecolor")
             || colorterm.eq_ignore_ascii_case("24bit")
         {
             ColorDepth::TrueColor
@@ -127,6 +127,30 @@ impl TerminalCapabilities {
             ColorDepth::Ansi256
         } else {
             ColorDepth::Ansi16
+        };
+
+        // KITTY ON: terminals that implement the kitty graphics protocol and advertise
+        // themselves unambiguously through the environment open the pixel route ENABLED here,
+        // passively, with no probe round-trip. This is the live "on-when-capable" switch, not a
+        // buried flag. A positive is safe because the per-frame route gate
+        // (`graphics::kitty::pixel_route`) still demotes to the cell encoder under tmux/screen,
+        // over ssh, or below true-color — so a kitty terminal multiplexed or tunnelled still
+        // falls back correctly. Emulators that do not self-identify are left `Unknown` for an
+        // active probe (`capability::probe`) to resolve; they are never silently forced off.
+        let kitty_graphics_terminal = term == "xterm-kitty"
+            || term == "xterm-ghostty"
+            || term == "ghostty"
+            || get("KITTY_WINDOW_ID").is_some()
+            || get("GHOSTTY_RESOURCES_DIR").is_some()
+            || get("TERM_PROGRAM").as_deref() == Some("WezTerm")
+            || get("WEZTERM_PANE").is_some();
+
+        // Those emulators are all true-color; pin the depth so a kitty terminal that never
+        // exported COLORTERM can't be spuriously demoted off the pixel route by the depth gate.
+        let (color_depth, kitty_graphics) = if kitty_graphics_terminal {
+            (ColorDepth::TrueColor, Capability::Supported)
+        } else {
+            (env_color_depth, Capability::Unknown)
         };
 
         Self {
@@ -138,7 +162,7 @@ impl TerminalCapabilities {
             insert_line: Capability::Supported,
             osc8_hyperlinks: Capability::Unknown,
             kitty_keyboard: Capability::Unknown,
-            kitty_graphics: Capability::Unknown,
+            kitty_graphics,
             sixel: Capability::Unknown,
             iterm_images: Capability::Unknown,
         }
@@ -460,6 +484,71 @@ mod tests {
             _ => None,
         });
         assert_eq!(caps.color_depth, ColorDepth::Ansi16);
+    }
+
+    #[test]
+    fn plain_xterm_leaves_kitty_graphics_unknown() {
+        // A terminal that does not self-identify is left for the active probe, never forced on.
+        let caps = TerminalCapabilities::from_env(|k| match k {
+            "TERM" => Some("xterm-256color".into()),
+            "COLORTERM" => Some("truecolor".into()),
+            _ => None,
+        });
+        assert_eq!(caps.kitty_graphics, Capability::Unknown);
+    }
+
+    #[test]
+    fn kitty_term_enables_graphics_on() {
+        // KITTY ON: a real kitty terminal opens the pixel route enabled, true-color.
+        let caps = TerminalCapabilities::from_env(|k| match k {
+            "TERM" => Some("xterm-kitty".into()),
+            "COLORTERM" => Some("truecolor".into()),
+            _ => None,
+        });
+        assert_eq!(caps.kitty_graphics, Capability::Supported);
+        assert_eq!(caps.color_depth, ColorDepth::TrueColor);
+    }
+
+    #[test]
+    fn kitty_window_id_enables_graphics_even_without_colorterm() {
+        // KITTY_WINDOW_ID alone is a kitty terminal; the depth is pinned true-color so the
+        // route's depth gate cannot spuriously demote it.
+        let caps = TerminalCapabilities::from_env(|k| match k {
+            "TERM" => Some("xterm-256color".into()),
+            "KITTY_WINDOW_ID" => Some("1".into()),
+            _ => None,
+        });
+        assert_eq!(caps.kitty_graphics, Capability::Supported);
+        assert_eq!(caps.color_depth, ColorDepth::TrueColor);
+    }
+
+    #[test]
+    fn ghostty_and_wezterm_enable_graphics() {
+        let ghostty = TerminalCapabilities::from_env(|k| match k {
+            "TERM" => Some("xterm-ghostty".into()),
+            _ => None,
+        });
+        assert_eq!(ghostty.kitty_graphics, Capability::Supported);
+        assert_eq!(ghostty.color_depth, ColorDepth::TrueColor);
+
+        let wezterm = TerminalCapabilities::from_env(|k| match k {
+            "TERM" => Some("xterm-256color".into()),
+            "TERM_PROGRAM" => Some("WezTerm".into()),
+            _ => None,
+        });
+        assert_eq!(wezterm.kitty_graphics, Capability::Supported);
+    }
+
+    #[test]
+    fn dumb_env_never_enables_graphics_even_if_kitty_hinted() {
+        // NO_COLOR / dumb take precedence (mono short-circuit) over any kitty hint.
+        let caps = TerminalCapabilities::from_env(|k| match k {
+            "TERM" => Some("xterm-kitty".into()),
+            "NO_COLOR" => Some("1".into()),
+            _ => None,
+        });
+        assert_eq!(caps.color_depth, ColorDepth::Mono);
+        assert_eq!(caps.kitty_graphics, Capability::Unknown);
     }
 
     #[test]

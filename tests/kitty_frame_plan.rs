@@ -122,9 +122,16 @@ fn upload(id: u32, r: &RgbaRaster) -> Vec<u8> {
     .into_bytes()
 }
 
-/// Lowercase delete: placements go, the data stays.
+/// Lowercase delete (`d=i`): placements go, the data stays — a resize/replacement of an image
+/// that is still resident.
 fn delete_keep(id: u32) -> Vec<u8> {
     format!("\x1b_Ga=d,d=i,i={id},q=2\x1b\\").into_bytes()
+}
+
+/// Uppercase delete (`d=I`): placements AND data go — a residency-cap eviction, which under
+/// Option B frees the image because the cache will never reuse it (a re-show re-uploads).
+fn delete_free(id: u32) -> Vec<u8> {
+    format!("\x1b_Ga=d,d=I,i={id},q=2\x1b\\").into_bytes()
 }
 
 fn place_virtual(id: u32, cols: u16, rows: u16) -> Vec<u8> {
@@ -401,13 +408,13 @@ fn red_eviction_by_the_residency_cap_precedes_the_new_upload() {
     plan.commit();
 
     let (placed, bytes2) = one_box_frame(&mut plan, &mut cache, &b, 4, 3);
-    let mut expected = delete_keep(ia);
+    let mut expected = delete_free(ia);
     expected.extend(upload(ib, &b));
     expected.extend(place_virtual(ib, 4, 3));
     assert_eq!(
         bytes2,
         expected,
-        "evict a (d=i), upload b, place b, got {:?}",
+        "evict a (d=I), upload b, place b, got {:?}",
         String::from_utf8_lossy(&bytes2)
     );
     let (got_id, _) = expect_pixels(placed);
@@ -430,7 +437,7 @@ fn red_reshown_evicted_image_is_uploaded_and_placed_again_at_the_same_size() {
     plan.commit();
 
     let (_, bytes) = one_box_frame(&mut plan, &mut cache, &a, 4, 3);
-    let mut expected = delete_keep(ib);
+    let mut expected = delete_free(ib);
     expected.extend(upload(ia, &a));
     expected.extend(place_virtual(ia, 4, 3));
     assert_eq!(bytes, expected, "evict b, upload a, place a");
@@ -496,7 +503,7 @@ fn outstanding_eviction() -> (KittyFramePlan, ImageCache, [RgbaRaster; 4], [u32;
     plan.commit();
 
     let (placed, bytes) = one_box_frame(&mut plan, &mut cache, &poses[2], 4, 3);
-    let mut expected = delete_keep(ids[0]);
+    let mut expected = delete_free(ids[0]);
     expected.extend(upload(ids[2], &poses[2]));
     expected.extend(place_virtual(ids[2], 4, 3));
     assert_eq!(bytes, expected, "evict A for C");
@@ -520,7 +527,7 @@ fn red_a_box_needing_a_second_eviction_while_one_is_outstanding_is_refused() {
     assert_eq!(plan.fallbacks(), &[BoxFallback::Refused]);
     assert_eq!(
         bytes,
-        delete_keep(ids[0]),
+        delete_free(ids[0]),
         "no upload for D; only the owed delete of A goes out again, got {:?}",
         String::from_utf8_lossy(&bytes)
     );
@@ -535,12 +542,12 @@ fn red_normal_eviction_resumes_once_the_owed_delete_is_confirmed() {
         plan.place(&mut cache, &poses[3], 4, 3),
         BoxPlacement::Fallback(BoxFallback::Refused)
     );
-    assert_eq!(plan.end_frame(), delete_keep(ids[0]));
+    assert_eq!(plan.end_frame(), delete_free(ids[0]));
     plan.commit();
 
     // B is now the least recently shown of {B, C}.
     let (placed, bytes) = one_box_frame(&mut plan, &mut cache, &poses[3], 4, 3);
-    let mut expected = delete_keep(ids[1]);
+    let mut expected = delete_free(ids[1]);
     expected.extend(upload(ids[3], &poses[3]));
     expected.extend(place_virtual(ids[3], 4, 3));
     assert_eq!(bytes, expected, "evict B for D");
@@ -567,7 +574,7 @@ fn red_second_eviction_in_one_frame_is_refused() {
     );
     let bytes = plan.end_frame();
     assert_eq!(plan.fallbacks(), &[BoxFallback::Refused]);
-    let mut expected = delete_keep(ids[0]);
+    let mut expected = delete_free(ids[0]);
     expected.extend(upload(ids[1], &b));
     expected.extend(place_virtual(ids[1], 4, 3));
     assert_eq!(bytes, expected, "evict a, upload b, place b; nothing for c");
@@ -700,4 +707,102 @@ fn green_commit_before_end_frame_is_a_no_op() {
     // Not committed after end_frame: the next frame re-uploads.
     let (_, again) = one_box_frame(&mut plan, &mut cache, &a, 4, 3);
     assert_eq!(again, expected, "the early commit made nothing resident");
+}
+
+// ---------------------------------------------------------------------------------------------
+// Per-frame upload budget (CacheLimits::max_frame_bytes) — GAP 1 of the #475 Kitty audit. The
+// budget is base64 payload bytes per frame; an avatar's single-chunk transmit payload is 2048
+// bytes (16*24*4 = 1536 raw -> 2048 base64). The standalone plan is unbudgeted; the adapter
+// budgets it from its cache limits (see tests/kitty_adapter.rs for the live-route proof).
+// ---------------------------------------------------------------------------------------------
+
+/// The payload peek is the exact transmit base64 length for a fresh image, and 0 once that image
+/// is resident (a hit uploads nothing) — so a steady re-show never consumes the frame budget.
+#[test]
+fn would_upload_payload_bytes_is_the_transmit_payload_then_zero_when_resident() {
+    let a = avatar(0);
+    let b = avatar(1);
+    let mut cache = ImageCache::new();
+    assert_eq!(cache.would_upload_payload_bytes(&a), b64(&raw(&a)).len());
+    assert_eq!(cache.would_upload_payload_bytes(&a), 2048);
+    cache.ensure(&a);
+    assert_eq!(
+        cache.would_upload_payload_bytes(&a),
+        0,
+        "resident: no upload"
+    );
+    assert_eq!(
+        cache.would_upload_payload_bytes(&b),
+        2048,
+        "a distinct image still uploads"
+    );
+}
+
+/// An unbudgeted plan (the standalone `new`/`default`) never defers for frame bytes: three
+/// distinct uploads in one frame all route to pixels (the residency cap is the only limiter).
+#[test]
+fn guard_unbudgeted_plan_never_defers_for_frame_bytes() {
+    let (a, b, c) = (avatar(0), avatar(1), avatar(2));
+    let mut cache = ImageCache::new();
+    let mut plan = KittyFramePlan::new();
+    plan.begin_frame();
+    expect_pixels(plan.place(&mut cache, &a, 4, 3));
+    expect_pixels(plan.place(&mut cache, &b, 4, 3));
+    expect_pixels(plan.place(&mut cache, &c, 4, 3));
+    assert!(plan.fallbacks().is_empty(), "no budget, no deferral");
+}
+
+/// The first upload of a frame is admitted even when it alone exceeds the budget, so an image
+/// larger than the whole budget still makes progress; the next distinct upload then defers.
+#[test]
+fn budget_admits_the_first_upload_even_when_it_alone_exceeds_the_budget() {
+    let (a, b) = (avatar(0), avatar(1));
+    let mut cache = ImageCache::new();
+    let mut plan = KittyFramePlan::with_budget(100); // < one 2048-byte avatar payload
+    plan.begin_frame();
+    expect_pixels(plan.place(&mut cache, &a, 4, 3)); // first: admitted regardless
+    assert!(
+        matches!(
+            plan.place(&mut cache, &b, 4, 3),
+            BoxPlacement::Fallback(BoxFallback::FrameBudget)
+        ),
+        "the second upload is deferred over budget"
+    );
+    assert_eq!(plan.fallbacks(), &[BoxFallback::FrameBudget]);
+}
+
+/// A budget of exactly two avatars: two fresh uploads fit, the third is deferred. The deferred
+/// box left the cache untouched, so the next frame uploads it; a resident re-show in between
+/// costs zero budget.
+#[test]
+fn budget_defers_the_third_upload_and_the_next_frame_uploads_it() {
+    let (a, b, c) = (avatar(0), avatar(1), avatar(2));
+    let ids = ids_for(CacheLimits::default(), &[&a, &b, &c]);
+    let mut cache = ImageCache::new();
+    let mut plan = KittyFramePlan::with_budget(4096); // room for two 2048-byte payloads
+
+    plan.begin_frame();
+    let (id_a, _) = expect_pixels(plan.place(&mut cache, &a, 4, 3)); // 2048
+    let (id_b, _) = expect_pixels(plan.place(&mut cache, &b, 4, 3)); // 4096, still within
+    assert!(
+        matches!(
+            plan.place(&mut cache, &c, 4, 3),
+            BoxPlacement::Fallback(BoxFallback::FrameBudget)
+        ),
+        "the third upload would reach 6144 > 4096"
+    );
+    assert_eq!((id_a, id_b), (ids[0], ids[1]));
+    let _ = plan.end_frame();
+    plan.commit(); // a and b are now resident
+
+    // Next frame: a resident re-show (0 payload) then the deferred image, which now uploads as
+    // the frame's first fresh upload.
+    plan.begin_frame();
+    expect_pixels(plan.place(&mut cache, &a, 4, 3)); // resident: no budget charge
+    let (id_c, _) = expect_pixels(plan.place(&mut cache, &c, 4, 3));
+    assert_eq!(
+        id_c, ids[2],
+        "the deferred image uploads once there is room"
+    );
+    assert!(plan.fallbacks().is_empty(), "nothing deferred this frame");
 }

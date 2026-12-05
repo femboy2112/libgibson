@@ -7,6 +7,8 @@
 
 #![cfg(unix)]
 
+#[path = "common/graphics_guard.rs"]
+mod graphics_guard;
 #[path = "common/pty_capture.rs"]
 mod pty_capture;
 
@@ -766,7 +768,10 @@ fn assert_unicode_rgb_graphics(raw: &str) {
         raw.contains("38;2;") && raw.contains("48;2;"),
         "two RGB subpixels per cell absent"
     );
-    assert!(!raw.contains("\x1b_G"), "Kitty graphics protocol forbidden");
+    assert!(
+        graphics_guard::only_kitty_query(raw),
+        "Kitty graphics protocol forbidden (only the non-destructive a=q capability query is admitted)"
+    );
     assert!(
         !raw.contains("\x1bP"),
         "Sixel/DCS graphics protocol forbidden"
@@ -775,6 +780,32 @@ fn assert_unicode_rgb_graphics(raw: &str) {
         !raw.contains("1337;File="),
         "inline image protocol forbidden"
     );
+}
+
+// GOD's no-hole guarantee (gate GOD-GATE-LG-KITTY-20261205): sharpening the guard to admit the
+// active probe's `a=q` query must NOT weaken it — it still fails on any real pixel transmission or
+// placement, including the implicit-transmit (no-`a=`) form.
+#[test]
+fn unicode_rgb_guard_admits_only_the_a_q_capability_query() {
+    // Admitted: the probe's detection query, and output with no Kitty APC at all.
+    assert!(
+        graphics_guard::only_kitty_query("\x1b_Gi=31,s=1,v=1,a=q,t=d,f=24;AAAA\x1b\\"),
+        "the a=q capability query must be admitted"
+    );
+    assert!(graphics_guard::only_kitty_query("plain cells, no graphics"));
+    // Forbidden: every real pixel-graphics APC must still trip the guard.
+    for leak in [
+        "\x1b_Ga=t,f=24,s=1,v=1;AAAA\x1b\\", // explicit transmit
+        "\x1b_Ga=T,f=24,s=1,v=1;AAAA\x1b\\", // transmit + display
+        "\x1b_Ga=p,i=31\x1b\\",              // placement
+        "\x1b_Ga=d,i=31\x1b\\",              // delete
+        "\x1b_Gf=24,s=1,v=1;AAAA\x1b\\",     // implicit transmit: no a= key (protocol default)
+    ] {
+        assert!(
+            !graphics_guard::only_kitty_query(leak),
+            "a real pixel-graphics APC must stay forbidden: {leak:?}"
+        );
+    }
 }
 
 #[test]

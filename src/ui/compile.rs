@@ -691,13 +691,34 @@ fn lower_role<A>(
             encoder,
         } => {
             let width = el.layout.width.unwrap_or(max.0).min(max.0).min(available);
-            if *encoder == crate::glyph::CellEncoder::HalfBlock {
+            let mut img = if *encoder == crate::glyph::CellEncoder::HalfBlock {
                 cx.build.skin.image(fitted, max.1, alt, width)
             } else {
                 cx.build
                     .skin
                     .image_encoded(fitted, *encoder, max.1, alt, width)
+            };
+            // Source-preserving lowering (kitty graphics route, design section 12):
+            // a `pixel_image` element keeps its `Arc<RgbaRaster>`; carry it on the
+            // lowered frame beside the fitted cells so the terminal adapter can route
+            // the box to pixels. Inert for layout/paint — the fallback stays
+            // byte-identical. Only when the box realized as the half-block image
+            // (not alt text), matching `skin.image`'s own 20x6 threshold, so an
+            // alt-text box is never silently turned into a pixel box.
+            if let Some(source) = el.image_source() {
+                let cols = width.min(cx.build.environment.width);
+                let rows = max.1;
+                if cols >= 20 && rows >= 6 {
+                    let fallback = img.children.clone();
+                    img.pixel_source = Some(crate::node::PixelSource {
+                        raster: std::sync::Arc::clone(source),
+                        cols,
+                        rows,
+                        fallback,
+                    });
+                }
             }
+            img
         }
         ElementKind::Heading(s) => Node::text(
             s,
@@ -973,7 +994,7 @@ fn lower_role<A>(
         }
         ElementKind::Viewport(x, y) => Node::viewport(*x, *y).children(children),
         ElementKind::Raw(raw) => {
-            let mut n = without_hit_tags(raw.clone());
+            let mut n = without_hit_tags((**raw).clone());
             n.children.extend(children);
             n
         }

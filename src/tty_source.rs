@@ -257,6 +257,12 @@ impl TtySource {
             return Err(hung_up());
         }
         loop {
+            // Finalise a pending capability probe whose deadline has passed even if the terminal is
+            // silent (no reply, no keystroke): it resolves the capability and flushes any held
+            // framing. A cheap no-op until the deadline.
+            if probe_fold_deadline().is_some_and(|d| Instant::now() >= d) {
+                self.fold_probe(&[]);
+            }
             if let Some(event) = self.next_pending() {
                 return Ok(Some(event));
             }
@@ -294,6 +300,19 @@ impl TtySource {
                     }
                 }
                 None => (left, forever),
+            };
+            // A pending capability probe shortens the wait to its deadline, so the loop wakes to
+            // finalise it promptly even when nothing is typed (kitty active-probe slice).
+            let (wait, wait_forever) = match probe_fold_deadline() {
+                Some(pd) => {
+                    let p_left = pd.saturating_duration_since(Instant::now());
+                    if wait_forever || p_left < wait {
+                        (p_left, false)
+                    } else {
+                        (wait, wait_forever)
+                    }
+                }
+                None => (wait, wait_forever),
             };
 
             let mut fds = [
@@ -410,6 +429,61 @@ impl TtySource {
         Err(hung_up())
     }
 
+    /// Feeds already-read input bytes (from the active capability probe) into the decoder and
+    /// queues whatever events they complete, so they are handed out before the fd is read. A
+    /// trailing lone `ESC` is kept pending exactly as an ordinary read would keep it.
+    fn seed(&mut self, bytes: &[u8]) {
+        if bytes.is_empty() {
+            return;
+        }
+        self.parser.advance(bytes, false);
+        self.decode();
+    }
+
+    /// Folds a terminal read through the capability-probe scanner while a probe is pending (kitty
+    /// active-probe slice). The two graphics replies (kitty APC / XTSMGRAPHICS) are accumulated as
+    /// evidence; every other byte — a real keystroke, a foreign DA1 reply (the probe no longer owns
+    /// DA1), a stray control reply, a complete non-reply CSI — is forwarded to the decoder through
+    /// [`seed`](Self::seed), so the probe never eats input and never steals another handshake's
+    /// DA1. On a positive kitty `a=q` reply (the sole Supported signal) or once the deadline has
+    /// passed, the evidence is finalised into [`PROBE_RESULT`] for the session, any still-incomplete
+    /// trailing reply framing is flushed to the decoder as input (never dropped), and the fold ends.
+    /// The full response window is preserved — a slow/SSH kitty may answer `a=q` late, and the
+    /// deadline is the only backstop. `fresh` may be empty, to drive only the deadline check from a
+    /// silent poll.
+    fn fold_probe(&mut self, fresh: &[u8]) {
+        use crate::capability::probe::scan_probe_replies;
+        let (new_input, finalize) = PROBE_FOLD.with(|cell| {
+            let mut guard = cell.borrow_mut();
+            let Some(fold) = guard.as_mut() else {
+                return (Vec::new(), None);
+            };
+            fold.raw.extend_from_slice(fresh);
+            let scan = scan_probe_replies(&fold.raw);
+            let new_input = scan.input.get(fold.forwarded..).unwrap_or(&[]).to_vec();
+            fold.forwarded = scan.input.len();
+            if scan.evidence.kitty.is_some() || Instant::now() >= fold.deadline {
+                let evidence = scan.evidence.clone();
+                let tail = scan.incomplete_tail.clone();
+                *guard = None;
+                (new_input, Some((evidence, tail)))
+            } else {
+                (new_input, None)
+            }
+        });
+        if !new_input.is_empty() {
+            self.seed(&new_input);
+        }
+        if let Some((evidence, tail)) = finalize {
+            // Flush any never-completed trailing reply framing back to the decoder as input, so a
+            // probe-shaped keystroke sequence that never finishes is replayed, not swallowed.
+            if !tail.is_empty() {
+                self.seed(&tail);
+            }
+            PROBE_RESULT.with(|r| *r.borrow_mut() = Some(evidence));
+        }
+    }
+
     fn read_once(&mut self) -> io::Result<ReadOutcome> {
         let mut buf = [0u8; READ_BUF];
         // SAFETY: `buf` is a valid writable buffer of READ_BUF bytes; `self.fd` is a
@@ -417,6 +491,13 @@ impl TtySource {
         let n = unsafe { libc::read(self.fd, buf.as_mut_ptr().cast(), READ_BUF) };
         if n > 0 {
             let n = n as usize;
+            if probe_fold_pending() {
+                // A capability probe is pending: fold its replies out of this read and forward the
+                // keystrokes to the decoder, rather than hand raw bytes (reply framing included) to
+                // the decoder (kitty active-probe slice). One reader, so input is never raced away.
+                self.fold_probe(&buf[..n]);
+                return Ok(ReadOutcome::Bytes);
+            }
             // While the flags are confirmed (or may be: the answer is pending) the Esc key is
             // `CSI 27u`, so a read ending in a lone ESC is a sequence split across reads: it waits
             // for the rest, up to `LONE_ESC_WAIT`.
@@ -613,6 +694,71 @@ static TERMINAL_SOURCE: Mutex<Option<(u64, TtySource)>> = Mutex::new(None);
 /// poll. Lets `reset` (session restore) return at once even while another thread is inside a
 /// long poll holding the source.
 static GENERATION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+struct ProbeFold {
+    /// Every byte read since the probe was armed. The scanner is re-run over the whole buffer each
+    /// read, so a reply split across reads is still recognised.
+    raw: Vec<u8>,
+    /// How many of `scan.input`'s bytes have already been handed to the decoder. `scan.input` only
+    /// ever grows by appending (a byte once resolved as input or as reply never changes when more
+    /// bytes arrive), so its un-forwarded suffix is exactly what is new this read.
+    forwarded: usize,
+    /// When the probe stops waiting for a kitty reply and resolves on what it has (the backstop,
+    /// since there is no sentinel). Must be the full response window — never shrunk.
+    deadline: Instant,
+}
+
+thread_local! {
+    /// Active capability-probe fold state (kitty active-probe slice). It REPLACES the earlier
+    /// separate-descriptor blocking read that stalled first paint and raced the event loop for the
+    /// user's first keystrokes. While a probe is pending the one input reader scans each terminal
+    /// read for the probe's two graphics replies (kitty APC / XTSMGRAPHICS) and forwards every
+    /// other byte — real keystrokes, a foreign DA1 reply (the probe no longer owns DA1), stray
+    /// control replies, complete non-reply sequences — straight to the decoder, so input is never
+    /// eaten, first paint is never gated, and no other handshake's DA1 is stolen. Finalised on a
+    /// positive kitty `a=q` reply or on the deadline, whichever comes first (the full response
+    /// window is preserved — never shrunk — so a slow/SSH kitty is still detected); any
+    /// still-incomplete trailing reply framing is flushed to the decoder as input, never dropped.
+    ///
+    /// Thread-local, not process-global: a session arms the probe, reads the reply and takes the
+    /// verdict all on its one event-loop thread (`enter_interactive` → `poll_event` → this source),
+    /// so the state belongs to that thread. This also keeps every test's source independent.
+    static PROBE_FOLD: std::cell::RefCell<Option<ProbeFold>> = const { std::cell::RefCell::new(None) };
+    /// The finalised probe evidence for this thread, set once the fold completes (DA1 or deadline).
+    /// The session takes it and folds it into its capabilities, one-shot.
+    static PROBE_RESULT: std::cell::RefCell<Option<crate::capability::probe::ProbeEvidence>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Arms the capability-probe fold, after the session has WRITTEN the probe request. One-shot: the
+/// session latches `graphics_probe_attempted` so it never re-arms. The reply is read by the one
+/// event-loop input reader (never a second descriptor), so there is no stall and no race for input.
+pub(crate) fn arm_graphics_probe(budget: Duration) {
+    PROBE_FOLD.with(|f| {
+        *f.borrow_mut() = Some(ProbeFold {
+            raw: Vec::new(),
+            forwarded: 0,
+            deadline: Instant::now() + budget,
+        });
+    });
+    PROBE_RESULT.with(|r| *r.borrow_mut() = None);
+}
+
+/// Takes the finalised probe evidence if the fold has completed, else `None`. The session calls
+/// this each interactive entry and folds a `Some` into its capabilities exactly once.
+pub(crate) fn take_graphics_probe_result() -> Option<crate::capability::probe::ProbeEvidence> {
+    PROBE_RESULT.with(|r| r.borrow_mut().take())
+}
+
+/// Whether a probe fold is currently pending on this thread.
+fn probe_fold_pending() -> bool {
+    PROBE_FOLD.with(|f| f.borrow().is_some())
+}
+
+/// The pending probe fold's deadline, if any — so a poll wait can wake to finalise it promptly.
+fn probe_fold_deadline() -> Option<Instant> {
+    PROBE_FOLD.with(|f| f.borrow().as_ref().map(|p| p.deadline))
+}
 
 /// The terminal input descriptor, chosen as crossterm's `tty_fd` chooses the terminal: stdin
 /// when it is a terminal, otherwise `/dev/tty`. Whether stdin is the terminal is the identity
@@ -1143,6 +1289,10 @@ pub(crate) fn poll(
 pub(crate) fn reset() {
     use std::sync::atomic::Ordering;
     GENERATION.fetch_add(1, Ordering::AcqRel);
+    // Drop any pending capability-probe fold and its result on this thread: they belong to the
+    // terminal this lease is giving up, never to the one the next session will probe and read.
+    PROBE_FOLD.with(|f| *f.borrow_mut() = None);
+    PROBE_RESULT.with(|r| *r.borrow_mut() = None);
     if let Ok(mut guard) = TERMINAL_SOURCE.try_lock() {
         *guard = None;
     }
@@ -1173,6 +1323,121 @@ mod tests {
 
     const WATCHDOG: Duration = Duration::from_secs(5);
     const FIXED_SIZE: SizeFn = || Ok((100, 40));
+
+    // The probe fold is thread-local (a session arms, reads and takes it all on its one event-loop
+    // thread), so these drive it on this test's thread: create the source here, arm, write the
+    // terminal's bytes to the master, poll the slave, then take the verdict — no worker thread.
+
+    /// The active-probe FOLD, driven through the real read path: a probe is armed, a reply plus a
+    /// keystroke arrive on one descriptor, and the single reader must capture the reply as evidence
+    /// while forwarding the keystroke to the app — never eating it (the load-bearing invariant of
+    /// the kitty active-probe slice, and the input-loss regression this fold fixes).
+    #[test]
+    fn fold_forwards_a_plain_keystroke_and_captures_the_reply() {
+        reset(); // clean this thread's probe state from any prior test
+        arm_graphics_probe(Duration::from_secs(5));
+        let (m, s) = pty();
+        let mut src = TtySource::new(s.as_raw_fd(), None, FIXED_SIZE).unwrap();
+        // A kitty-OK graphics reply, a plain 'a' keystroke, then a (foreign) DA1 reply.
+        write_all(&m, b"\x1b_Gi=31;OK\x1b\\a\x1b[?62;c");
+        let ev = src.poll(Duration::from_millis(500)).expect("poll ok");
+        assert_eq!(
+            ev,
+            Some(key('a')),
+            "the plain keystroke typed at interactive entry survives the probe, not eaten"
+        );
+        let result =
+            take_graphics_probe_result().expect("the fold finalised on the kitty a=q reply");
+        assert!(
+            result.kitty.as_ref().is_some_and(|k| k.ok),
+            "the kitty a=q reply was captured as evidence (the Supported-flip is preserved)"
+        );
+        assert!(
+            result.da1.is_none(),
+            "the probe does not capture DA1; a foreign DA1 reply is forwarded, not consumed"
+        );
+        reset();
+        drop(src);
+        drop((m, s));
+    }
+
+    /// The ambiguous-prefix case GOD flagged: an ESC-prefixed sequence that LOOKS like it might
+    /// start a reply frame (`ESC [`) but resolves to a keystroke (the Up arrow) must reach the app
+    /// intact, not be swallowed by the probe fold.
+    #[test]
+    fn fold_forwards_an_esc_prefixed_keystroke_during_the_probe() {
+        reset();
+        arm_graphics_probe(Duration::from_secs(5));
+        let (m, s) = pty();
+        let mut src = TtySource::new(s.as_raw_fd(), None, FIXED_SIZE).unwrap();
+        // Up arrow (an ESC [ sequence that is NOT a graphics reply), then a foreign DA1 reply.
+        write_all(&m, b"\x1b[A\x1b[?62;c");
+        let ev = src.poll(Duration::from_millis(500)).expect("poll ok");
+        assert_eq!(
+            ev,
+            Some(CtEvent::Key(KeyEvent::new(K::Up, M::NONE))),
+            "an ESC-prefixed keystroke typed during the probe window reaches the app intact"
+        );
+        reset();
+        drop(src);
+        drop((m, s));
+    }
+
+    /// A slow / delayed-response kitty: the `a=q` reply itself arrives SPLIT across two reads (the
+    /// APC body first, its `ESC \` terminator only later). The full response window must be
+    /// preserved — the reply is still captured once it completes — so the Supported-flip does not
+    /// regress on a slow or SSH-tunnelled terminal, where `a=q` is now the sole positive signal.
+    #[test]
+    fn fold_captures_a_reply_that_arrives_slowly_across_reads() {
+        reset();
+        arm_graphics_probe(Duration::from_secs(5));
+        let (m, s) = pty();
+        let mut src = TtySource::new(s.as_raw_fd(), None, FIXED_SIZE).unwrap();
+        // First read: the kitty APC body WITHOUT its ESC \ terminator — not yet a complete reply.
+        write_all(&m, b"\x1b_Gi=31;OK");
+        let _ = src.poll(Duration::from_millis(100)).expect("poll ok");
+        assert!(
+            take_graphics_probe_result().is_none(),
+            "an incomplete a=q reply does not finalise the probe"
+        );
+        // Later read: the slow terminal finally sends the APC terminator, completing a=q.
+        write_all(&m, b"\x1b\\");
+        let _ = src.poll(Duration::from_millis(100)).expect("poll ok");
+        let result =
+            take_graphics_probe_result().expect("finalised once the slow a=q reply completed");
+        assert!(
+            result.kitty.as_ref().is_some_and(|k| k.ok),
+            "an a=q reply split across reads is still captured: full window preserved, a=q alone flips Supported"
+        );
+        assert!(result.da1.is_none(), "no DA1 is captured");
+        reset();
+        drop(src);
+        drop((m, s));
+    }
+
+    /// With no DA1 sentinel the fold resolves at its deadline (leaving the capability Unknown →
+    /// cells) rather than hanging, and flushes any held, never-completed reply framing back to the
+    /// decoder as input rather than dropping it.
+    #[test]
+    fn fold_resolves_unknown_on_deadline_without_dropping_held_framing() {
+        reset();
+        arm_graphics_probe(Duration::from_millis(60));
+        let (m, s) = pty();
+        let mut src = TtySource::new(s.as_raw_fd(), None, FIXED_SIZE).unwrap();
+        // A partial APC that never completes (no `ESC \` terminator): it must be flushed on the
+        // deadline, not left to eat the stream.
+        write_all(&m, b"\x1b_Gnever-completes");
+        // Poll past the 60ms deadline; the fold finalises Unknown and flushes the held framing.
+        let _ = src.poll(Duration::from_millis(400)).expect("poll ok");
+        let result = take_graphics_probe_result().expect("the fold finalised on the deadline");
+        assert!(
+            result.da1.is_none(),
+            "no sentinel within the budget leaves the capability Unknown"
+        );
+        reset();
+        drop(src);
+        drop((m, s));
+    }
 
     /// A raw-mode pty pair: `(master, slave)`, both close-on-exec.
     fn pty() -> (OwnedFd, OwnedFd) {
