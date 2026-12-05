@@ -15,6 +15,8 @@
 
 #[path = "common/pty_capture.rs"]
 mod pty_capture;
+#[path = "common/graphics_guard.rs"]
+mod graphics_guard;
 
 use portable_pty::CommandBuilder;
 use std::time::{Duration, Instant};
@@ -371,7 +373,13 @@ fn acid_graphical_and_feedback_resize_torture_restores_terminal() {
             raw.contains('▀') && raw.contains("38;2;") && raw.contains("48;2;"),
             "RGB raster path not exercised for {name} {args:?}"
         );
-        assert!(!raw.contains("\x1b_G") && !raw.contains("\x1bP") && !raw.contains("1337;File="));
+        // Allowlist the active probe's non-destructive a=q capability query; still forbid every
+        // real pixel protocol (kitty transmit/place, sixel/DCS, inline image). See graphics_guard.
+        assert!(
+            graphics_guard::only_kitty_query(&raw),
+            "Kitty graphics protocol forbidden (only the a=q capability query is admitted)"
+        );
+        assert!(!raw.contains("\x1bP") && !raw.contains("1337;File="));
         h.send("\x03");
         assert!(
             h.wait_exit(Duration::from_secs(2)),
@@ -456,7 +464,13 @@ fn acid_cinematic_shots_resize_without_losing_input_or_terminal_state() {
             raw.contains('▀') && raw.contains("38;2;") && raw.contains("48;2;"),
             "{stage} did not exercise RGB cells"
         );
-        assert!(!raw.contains("\x1b_G") && !raw.contains("\x1bP") && !raw.contains("1337;File="));
+        // Allowlist the active probe's non-destructive a=q capability query; still forbid every
+        // real pixel protocol (kitty transmit/place, sixel/DCS, inline image). See graphics_guard.
+        assert!(
+            graphics_guard::only_kitty_query(&raw),
+            "Kitty graphics protocol forbidden (only the a=q capability query is admitted)"
+        );
+        assert!(!raw.contains("\x1bP") && !raw.contains("1337;File="));
         h.send("\x03");
         assert!(
             h.wait_exit(Duration::from_secs(2)),

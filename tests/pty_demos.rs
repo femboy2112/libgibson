@@ -9,6 +9,8 @@
 
 #[path = "common/pty_capture.rs"]
 mod pty_capture;
+#[path = "common/graphics_guard.rs"]
+mod graphics_guard;
 
 use portable_pty::CommandBuilder;
 use std::time::{Duration, Instant};
@@ -760,23 +762,6 @@ fn acid_responsive_compositions_survive_all_color_capabilities() {
     }
 }
 
-/// True iff every Kitty graphics APC (`\x1b_G…`) in `raw` is the active capability probe's
-/// non-destructive detection query — control data whose sole action field is the explicit `a=q`
-/// (design §4: sets no mode, pushes no stack, transmits no image). Allowlist, not blocklist:
-/// anything else trips — transmission (`a=t` / `a=T`), placement (`a=p`), delete (`a=d`), and
-/// critically the implicit-transmit form with **no** `a=` key at all, since the Kitty protocol
-/// defaults a missing action to transmit. So the guard still forbids every real pixel leak.
-fn only_kitty_query(raw: &str) -> bool {
-    raw.match_indices("\x1b_G").all(|(start, _)| {
-        let control = raw[start + "\x1b_G".len()..]
-            .split([';', '\x1b'])
-            .next()
-            .unwrap_or("");
-        let actions: Vec<&str> = control.split(',').filter(|f| f.starts_with("a=")).collect();
-        actions == ["a=q"]
-    })
-}
-
 fn assert_unicode_rgb_graphics(raw: &str) {
     assert!(raw.contains('▀'), "half-block RGB realization absent");
     assert!(
@@ -784,7 +769,7 @@ fn assert_unicode_rgb_graphics(raw: &str) {
         "two RGB subpixels per cell absent"
     );
     assert!(
-        only_kitty_query(raw),
+        graphics_guard::only_kitty_query(raw),
         "Kitty graphics protocol forbidden (only the non-destructive a=q capability query is admitted)"
     );
     assert!(
@@ -804,10 +789,10 @@ fn assert_unicode_rgb_graphics(raw: &str) {
 fn unicode_rgb_guard_admits_only_the_a_q_capability_query() {
     // Admitted: the probe's detection query, and output with no Kitty APC at all.
     assert!(
-        only_kitty_query("\x1b_Gi=31,s=1,v=1,a=q,t=d,f=24;AAAA\x1b\\"),
+        graphics_guard::only_kitty_query("\x1b_Gi=31,s=1,v=1,a=q,t=d,f=24;AAAA\x1b\\"),
         "the a=q capability query must be admitted"
     );
-    assert!(only_kitty_query("plain cells, no graphics"));
+    assert!(graphics_guard::only_kitty_query("plain cells, no graphics"));
     // Forbidden: every real pixel-graphics APC must still trip the guard.
     for leak in [
         "\x1b_Ga=t,f=24,s=1,v=1;AAAA\x1b\\", // explicit transmit
@@ -817,7 +802,7 @@ fn unicode_rgb_guard_admits_only_the_a_q_capability_query() {
         "\x1b_Gf=24,s=1,v=1;AAAA\x1b\\",     // implicit transmit: no a= key (protocol default)
     ] {
         assert!(
-            !only_kitty_query(leak),
+            !graphics_guard::only_kitty_query(leak),
             "a real pixel-graphics APC must stay forbidden: {leak:?}"
         );
     }
