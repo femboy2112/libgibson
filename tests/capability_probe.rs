@@ -201,36 +201,45 @@ fn find(hay: &[u8], needle: &[u8]) -> Option<usize> {
 }
 
 #[test]
-fn red_request_ends_with_da1_sentinel() {
+fn red_request_has_no_da1_sentinel() {
+    // Option A: the probe deliberately omits DA1. A shared DA1 made the reply-fold steal another
+    // handshake's DA1 reply (key-release reporting also ends in `ESC [ c`). The kitty `a=q` reply
+    // is the positive signal; a non-answering terminal is resolved at the deadline, not a sentinel.
     let req = probe_request_bytes();
-    assert!(req.ends_with(b"\x1b[c"), "{req:?}");
     let da1_count = req.windows(3).filter(|w| *w == b"\x1b[c").count();
-    assert_eq!(da1_count, 1, "DA1 is written exactly once, last");
+    assert_eq!(da1_count, 0, "no DA1 is written: {req:?}");
+    assert!(
+        req.ends_with(b"\x1b[?1;1;0S"),
+        "it ends on the last XTSMGRAPHICS read: {req:?}"
+    );
 }
 
 #[test]
-fn red_request_kitty_query_precedes_da1() {
+fn red_request_kitty_query_precedes_the_xtsmgraphics_reads() {
     let req = probe_request_bytes();
     let kitty = find(req, b"\x1b_Gi=31,s=1,v=1,a=q,t=d,f=24;AAAA\x1b\\").expect("kitty query");
-    let da1 = find(req, b"\x1b[c").expect("DA1");
-    assert!(kitty < da1);
+    let geometry = find(req, b"\x1b[?2;1;0S").expect("geometry read");
+    assert!(kitty < geometry, "the kitty query is written first");
 }
 
 #[test]
-fn red_request_reads_xtsmgraphics_before_da1() {
+fn red_request_reads_both_xtsmgraphics_items() {
     let req = probe_request_bytes();
-    let da1 = find(req, b"\x1b[c").expect("DA1");
+    let kitty = find(req, b"\x1b_Gi=31,s=1,v=1,a=q,t=d,f=24;AAAA\x1b\\").expect("kitty query");
     let geometry = find(req, b"\x1b[?2;1;0S").expect("geometry read");
     let colors = find(req, b"\x1b[?1;1;0S").expect("colour register read");
-    assert!(geometry < da1 && colors < da1);
+    assert!(
+        kitty < geometry && kitty < colors,
+        "both XTSMGRAPHICS reads follow the kitty query"
+    );
 }
 
 #[test]
 fn red_request_is_non_destructive() {
     let req = probe_request_bytes();
     assert!(!req.is_empty());
-    // Every CSI in the request is a query: final byte `S` (XTSMGRAPHICS) or `c` (DA1). No mode
-    // set or reset (`h`/`l`), no keyboard push (`u`), no cursor movement or erase.
+    // Every CSI in the request is a query: final byte `S` (XTSMGRAPHICS); no DA1 is written. No
+    // mode set or reset (`h`/`l`), no keyboard push (`u`), no cursor movement or erase.
     let mut i = 0;
     while i < req.len() {
         if req[i] == 0x1b && req.get(i + 1) == Some(&b'[') {
@@ -239,11 +248,7 @@ fn red_request_is_non_destructive() {
                 .position(|b| (0x40..=0x7e).contains(b))
                 .expect("a CSI has a final byte");
             let fin = req[i + 2 + end];
-            assert!(
-                fin == b'S' || fin == b'c',
-                "unexpected CSI final {:?}",
-                fin as char
-            );
+            assert!(fin == b'S', "unexpected CSI final {:?}", fin as char);
             i += 2 + end + 1;
         } else {
             i += 1;
@@ -254,20 +259,24 @@ fn red_request_is_non_destructive() {
 // ---- the live scanner: a raw reply burst -> evidence + leftover input ----------------------
 //
 // `scan_probe_replies` is the pure half of the active probe: the live driver reads the terminal
-// into a buffer and hands it here after every read. `evidence.da1.is_some()` means the DA1
-// sentinel has arrived; `consumed` marks where post-sentinel startup input begins.
+// into a buffer and hands it here after every read, then finalises on a positive kitty `a=q`
+// reply or its deadline. There is no sentinel: the probe omits DA1, so a DA1 reply in the burst
+// belongs to another handshake and is forwarded via `input`, never captured.
 
 #[test]
-fn scan_kitty_burst_collects_reply_and_sentinel() {
+fn scan_kitty_burst_collects_the_reply_and_forwards_a_trailing_da1() {
     let mut raw = Vec::new();
     raw.extend_from_slice(KITTY_OK);
     raw.extend_from_slice(KITTY_DA1);
     let scan = scan_probe_replies(&raw);
     assert!(scan.evidence.kitty.as_ref().expect("kitty reply").ok);
-    assert_eq!(scan.evidence.da1, Some(vec![62]));
-    assert!(scan.input.is_empty(), "no leftover input");
+    assert_eq!(scan.evidence.da1, None, "the probe no longer captures DA1");
+    assert_eq!(
+        scan.input, KITTY_DA1,
+        "a DA1 reply is forwarded, not consumed"
+    );
     assert!(scan.incomplete_tail.is_empty());
-    // The scanner's evidence drives the same table the unit tests exercise.
+    // The kitty `a=q` reply ALONE drives the table to Supported (no DA1 needed).
     let v = decide(&scan.evidence, env(KITTY_ENV));
     assert_eq!(v.kitty_graphics.state, Capability::Supported);
     assert_eq!(v.kitty_graphics.reason, ProbeReason::Replied);
@@ -275,7 +284,8 @@ fn scan_kitty_burst_collects_reply_and_sentinel() {
 
 #[test]
 fn scan_files_xtsmgraphics_by_item_not_arrival_order() {
-    // Colours (item 1) arrive before geometry (item 2): both are still filed correctly.
+    // Colours (item 1) arrive before geometry (item 2): both are still filed correctly. A trailing
+    // DA1 reply is forwarded, not captured (the probe no longer owns DA1).
     let mut raw = Vec::new();
     raw.extend_from_slice(XTSM_COLORS_OK);
     raw.extend_from_slice(XTSM_GEOMETRY_OK);
@@ -286,40 +296,44 @@ fn scan_files_xtsmgraphics_by_item_not_arrival_order() {
         2
     );
     assert_eq!(scan.evidence.xtsm_colors.as_ref().expect("colours").item, 1);
-    assert!(scan.evidence.da1.as_ref().expect("da1").contains(&4));
-    assert!(scan.input.is_empty());
-    assert_eq!(
-        decide(&scan.evidence, env(PLAIN_ENV)).sixel.state,
-        Capability::Supported
-    );
+    assert_eq!(scan.evidence.da1, None, "DA1 is forwarded, not captured");
+    assert_eq!(scan.input, XTERM_SIXEL_DA1, "the DA1 reply reaches input");
 }
 
 #[test]
-fn scan_forwards_input_typed_after_the_sentinel() {
+fn scan_forwards_a_trailing_da1_and_the_input_after_it() {
     let mut raw = Vec::new();
     raw.extend_from_slice(KITTY_OK);
     raw.extend_from_slice(KITTY_DA1);
     let leftover: &[u8] = b"hi\x1b[A"; // two chars and an Up arrow, typed during startup
     raw.extend_from_slice(leftover);
     let scan = scan_probe_replies(&raw);
-    assert!(scan.evidence.da1.is_some());
-    assert_eq!(scan.input, leftover, "startup keystrokes preserved");
+    assert_eq!(scan.evidence.da1, None);
+    let mut expected = KITTY_DA1.to_vec();
+    expected.extend_from_slice(leftover);
+    assert_eq!(
+        scan.input, expected,
+        "the DA1 reply and the startup keystrokes are all forwarded"
+    );
 }
 
 #[test]
-fn scan_preserves_a_key_typed_before_the_sentinel() {
-    // GOD's load-bearing invariant: a key typed during the probe, BEFORE DA1, must reach input —
-    // even one whose escape sequence is itself a complete CSI (an arrow key).
+fn scan_preserves_a_key_typed_during_the_probe() {
+    // GOD's load-bearing invariant: a key typed during the probe must reach input — even one whose
+    // escape sequence is itself a complete CSI (an arrow key). A trailing DA1 reply is forwarded
+    // too (it belongs to another handshake), never eaten.
     let mut raw = Vec::new();
     raw.extend_from_slice(KITTY_OK);
-    raw.extend_from_slice(b"\x1b[A"); // Up arrow, typed before DA1 lands
+    raw.extend_from_slice(b"\x1b[A"); // Up arrow, typed during the probe
     raw.extend_from_slice(KITTY_DA1);
     let scan = scan_probe_replies(&raw);
     assert!(scan.evidence.kitty.is_some());
-    assert!(scan.evidence.da1.is_some());
+    assert_eq!(scan.evidence.da1, None);
+    let mut expected = b"\x1b[A".to_vec();
+    expected.extend_from_slice(KITTY_DA1);
     assert_eq!(
-        scan.input, b"\x1b[A",
-        "a key typed before the sentinel is forwarded"
+        scan.input, expected,
+        "the key and the forwarded DA1 both reach input"
     );
 }
 
@@ -354,8 +368,11 @@ fn scan_forwards_a_stray_byte_between_replies_as_input() {
     raw.extend_from_slice(KITTY_DA1);
     let scan = scan_probe_replies(&raw);
     assert!(scan.evidence.kitty.is_some());
-    assert_eq!(scan.evidence.da1, Some(vec![62]));
-    assert_eq!(scan.input, b"X", "a stray key is forwarded, never eaten");
+    assert_eq!(scan.evidence.da1, None);
+    assert_eq!(
+        scan.input, b"X\x1b[?62;c",
+        "the stray key and the forwarded DA1 both reach input"
+    );
 }
 
 #[test]

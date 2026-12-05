@@ -809,49 +809,55 @@ impl TerminalSession {
 
         self.enable_bracketed_paste_on(&mut self.output_writer())?;
 
-        // Active capability probe (kitty active-probe slice, #475): if the environment did not
-        // already settle kitty-graphics support, ask the terminal directly now that raw mode is
-        // on and the input terminal is acquired. One-shot, synchronous, bounded by
-        // GRAPHICS_PROBE_BUDGET; non-destructive; it forwards any startup keystroke it reads back
-        // into the input source, so it never eats input. It only ever extends detection
-        // (`Unknown` → resolved), never turning an env-set capability off.
+        // Active capability probe (kitty active-probe slice, #475), progressive and non-blocking:
+        // fold in the verdict first if a probe armed earlier has since resolved (its reply — or its
+        // deadline — reached the one event-loop input reader), then arm a fresh probe when the
+        // environment left kitty-graphics unsettled. The probe NEVER blocks here and NEVER reads a
+        // second descriptor, so first paint is not gated and the first keystrokes are not eaten;
+        // detection simply upgrades `Unknown` → resolved a frame or two later, then pixels follow.
         #[cfg(unix)]
-        if self.capabilities.kitty_graphics == Capability::Unknown && !self.graphics_probe_attempted
         {
-            self.run_graphics_probe();
+            if let Some(evidence) = crate::tty_source::take_graphics_probe_result() {
+                use crate::capability::probe::decide;
+                let verdict = decide(&evidence, |k| std::env::var(k).ok());
+                self.capabilities = self.capabilities.with_probe(&verdict);
+            }
+            if self.capabilities.kitty_graphics == Capability::Unknown
+                && !self.graphics_probe_attempted
+            {
+                self.run_graphics_probe();
+            }
         }
 
         Ok(())
     }
 
-    /// Writes the capability-probe request and folds the terminal's reply into `capabilities`
-    /// (kitty active-probe slice). Best-effort: a write/read error or a non-answering terminal
-    /// simply leaves the capability `Unknown`. It only extends detection — [`with_probe`] keeps a
-    /// capability the environment already set and never turns one off.
+    /// Writes the capability-probe request and arms the input reader's fold to read the reply
+    /// (kitty active-probe slice). It does NOT read or block here: the one event-loop reader folds
+    /// the reply out of the normal input stream — forwarding any keystroke typed during the probe
+    /// straight through, so input is never eaten and first paint is never gated — and
+    /// [`enter_interactive`](Self::enter_interactive) folds the resolved verdict into `capabilities`
+    /// on a later entry. Best-effort: a write error or a non-answering terminal simply leaves the
+    /// capability `Unknown` → cells. It only extends detection, never turning an env-set value off.
     #[cfg(unix)]
     fn run_graphics_probe(&mut self) {
-        use crate::capability::probe::{decide, probe_request_bytes};
-        // One-shot: a single handshake per session, whatever its outcome. Latched before the
-        // early returns below so a terminal that never answers is not re-probed on every poll.
+        use crate::capability::probe::probe_request_bytes;
+        // One-shot: a single handshake per session, whatever its outcome. Latched before the early
+        // returns below so a terminal that never answers is not re-armed on every poll.
         self.graphics_probe_attempted = true;
-        // The reply is read from the same descriptor identity the event loop uses; without a
-        // latched terminal source there is nothing to read from, so skip.
-        let Some(stdin_is_terminal) = crate::input::probe_terminal_source() else {
+        // The reply is read by the one event-loop input reader (the capability-probe fold), from
+        // the descriptor identity that loop uses; without a latched terminal source there is
+        // nothing to read from, so skip.
+        if crate::input::probe_terminal_source().is_none() {
             return;
-        };
+        }
         {
             let mut out = self.output_writer();
             if out.write_all(probe_request_bytes()).is_err() || out.flush().is_err() {
                 return;
             }
         }
-        let Ok(evidence) =
-            crate::tty_source::read_probe_reply(GRAPHICS_PROBE_BUDGET, stdin_is_terminal)
-        else {
-            return;
-        };
-        let verdict = decide(&evidence, |k| std::env::var(k).ok());
-        self.capabilities = self.capabilities.with_probe(&verdict);
+        crate::tty_source::arm_graphics_probe(GRAPHICS_PROBE_BUDGET);
     }
 
     /// Takes the owner-thread panic hook's screen notice (#328). On `true` the hook has shown the
