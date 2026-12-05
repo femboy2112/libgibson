@@ -111,7 +111,13 @@ impl TerminalGraphicsAdapter {
         if matches!(route, PixelRoute::Pixels) {
             self.plan.begin_frame();
         }
-        let Self { cache, plan } = self;
+        // `limits` is only consulted on `reset`; split-borrow just `cache` and `plan` here.
+        // Named exhaustively (not `..`) so a new field forces this site to be revisited.
+        let Self {
+            cache,
+            plan,
+            limits: _,
+        } = self;
         adapt_tree(root, route, cache, plan, &mut report);
         report
     }

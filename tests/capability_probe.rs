@@ -263,7 +263,7 @@ fn scan_kitty_burst_collects_reply_and_sentinel() {
     raw.extend_from_slice(KITTY_OK);
     raw.extend_from_slice(KITTY_DA1);
     let scan = scan_probe_replies(&raw);
-    assert!(scan.evidence.kitty.expect("kitty reply").ok);
+    assert!(scan.evidence.kitty.as_ref().expect("kitty reply").ok);
     assert_eq!(scan.evidence.da1, Some(vec![62]));
     assert!(scan.input.is_empty(), "no leftover input");
     assert!(scan.incomplete_tail.is_empty());
@@ -281,9 +281,9 @@ fn scan_files_xtsmgraphics_by_item_not_arrival_order() {
     raw.extend_from_slice(XTSM_GEOMETRY_OK);
     raw.extend_from_slice(XTERM_SIXEL_DA1);
     let scan = scan_probe_replies(&raw);
-    assert_eq!(scan.evidence.xtsm_geometry.expect("geometry").item, 2);
-    assert_eq!(scan.evidence.xtsm_colors.expect("colours").item, 1);
-    assert!(scan.evidence.da1.expect("da1").contains(&4));
+    assert_eq!(scan.evidence.xtsm_geometry.as_ref().expect("geometry").item, 2);
+    assert_eq!(scan.evidence.xtsm_colors.as_ref().expect("colours").item, 1);
+    assert!(scan.evidence.da1.as_ref().expect("da1").contains(&4));
     assert!(scan.input.is_empty());
     assert_eq!(
         decide(&scan.evidence, env(PLAIN_ENV)).sixel.state,
