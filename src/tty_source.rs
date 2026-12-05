@@ -410,6 +410,17 @@ impl TtySource {
         Err(hung_up())
     }
 
+    /// Feeds already-read input bytes (from the active capability probe) into the decoder and
+    /// queues whatever events they complete, so they are handed out before the fd is read. A
+    /// trailing lone `ESC` is kept pending exactly as an ordinary read would keep it.
+    fn seed(&mut self, bytes: &[u8]) {
+        if bytes.is_empty() {
+            return;
+        }
+        self.parser.advance(bytes, false);
+        self.decode();
+    }
+
     fn read_once(&mut self) -> io::Result<ReadOutcome> {
         let mut buf = [0u8; READ_BUF];
         // SAFETY: `buf` is a valid writable buffer of READ_BUF bytes; `self.fd` is a
@@ -613,6 +624,29 @@ static TERMINAL_SOURCE: Mutex<Option<(u64, TtySource)>> = Mutex::new(None);
 /// poll. Lets `reset` (session restore) return at once even while another thread is inside a
 /// long poll holding the source.
 static GENERATION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Terminal input the active capability probe read off the wire but that is not part of a probe
+/// reply — a startup keystroke typed during the probe. It is drained into the source's decoder
+/// when the source is next (re)created, so the probe never discards input. Cleared by [`reset`]
+/// so a seed from one lease can never leak into the next.
+static PENDING_SEED: Mutex<Vec<u8>> = Mutex::new(Vec::new());
+
+/// Queues probe-read input bytes to be delivered through the source's own decoder on the next
+/// poll (see [`PENDING_SEED`]). A no-op for an empty slice.
+pub(crate) fn seed_input(bytes: &[u8]) {
+    if bytes.is_empty() {
+        return;
+    }
+    PENDING_SEED
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .extend_from_slice(bytes);
+}
+
+/// Takes the queued probe seed, leaving it empty.
+fn take_pending_seed() -> Vec<u8> {
+    std::mem::take(&mut *PENDING_SEED.lock().unwrap_or_else(|p| p.into_inner()))
+}
 
 /// The terminal input descriptor, chosen as crossterm's `tty_fd` chooses the terminal: stdin
 /// when it is a terminal, otherwise `/dev/tty`. Whether stdin is the terminal is the identity
@@ -1116,6 +1150,9 @@ pub(crate) fn poll(
         let mut source = TtySource::new(fd, Some(receiver), crate::session::managed_output_size)?;
         source._owned = owned;
         source.winch_id = Some(id);
+        // Deliver any input the active capability probe read off the wire (a startup keystroke
+        // typed during the probe) through this source's decoder, before its fd is ever read.
+        source.seed(&take_pending_seed());
         *guard = Some((generation, source));
     }
     let left = deadline.map_or(Duration::MAX, |d| {
@@ -1143,9 +1180,88 @@ pub(crate) fn poll(
 pub(crate) fn reset() {
     use std::sync::atomic::Ordering;
     GENERATION.fetch_add(1, Ordering::AcqRel);
+    // Drop any probe seed from a prior lease: it belongs to the terminal that lease held, never
+    // to the one this session is about to probe and read.
+    let _ = take_pending_seed();
     if let Ok(mut guard) = TERMINAL_SOURCE.try_lock() {
         *guard = None;
     }
+}
+
+/// Whether `fd` becomes readable before `deadline`, blocking up to the remaining time. A hangup
+/// or error also returns `true`, so the caller's read observes the EOF/error and stops.
+fn fd_readable_until(fd: RawFd, deadline: Option<Instant>) -> bool {
+    let left = remaining(deadline);
+    if left.is_zero() {
+        return false;
+    }
+    let mut p = libc::pollfd {
+        fd,
+        events: libc::POLLIN,
+        revents: 0,
+    };
+    let ms = poll_timeout_ms(left, false);
+    // SAFETY: one valid pollfd; a finite, non-negative timeout.
+    let rc = unsafe { libc::poll(&mut p, 1, ms) };
+    rc > 0 && p.revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR) != 0
+}
+
+/// Reads the terminal's reply to the capability-probe request from the input terminal, up to
+/// `budget`, and returns the parsed [`ProbeEvidence`](crate::capability::probe::ProbeEvidence).
+///
+/// The caller must already have WRITTEN the probe request (the request ends in a DA1 query, whose
+/// reply is the sentinel: once it arrives the read stops). Terminal input that is not part of a
+/// recognised reply — a startup keystroke typed during the probe — is handed to [`seed_input`] so
+/// the next [`poll`] delivers it: the probe never eats input. On timeout the evidence has
+/// `da1 == None` (the caller then leaves the capability `Unknown` → cells), and whatever was read
+/// is seeded, incomplete framing included.
+///
+/// One-shot and bounded: it polls the descriptor with the remaining budget and reads only when it
+/// is readable, so it never blocks the session past `budget`.
+pub(crate) fn read_probe_reply(
+    budget: Duration,
+    stdin_is_terminal: bool,
+) -> io::Result<crate::capability::probe::ProbeEvidence> {
+    // Our own descriptor of the input terminal, dropped (closed) when this returns.
+    let (fd, _owned) = terminal_input_fd(stdin_is_terminal)?;
+    let (evidence, seed) = read_probe_reply_fd(fd, budget)?;
+    // Forward every non-reply byte (startup keystrokes / stray replies / incomplete framing) so
+    // the next poll delivers it through the source's decoder: the probe never eats input.
+    seed_input(&seed);
+    Ok(evidence)
+}
+
+/// The descriptor-level core of [`read_probe_reply`]: reads the reply burst from `fd` up to
+/// `budget` and returns the parsed evidence plus the input bytes to forward (keystrokes typed
+/// during the probe, stray replies, any incomplete trailing framing at the deadline). It touches
+/// no process-global state, so a test can drive it with any readable descriptor (a pipe or a pty).
+fn read_probe_reply_fd(
+    fd: RawFd,
+    budget: Duration,
+) -> io::Result<(crate::capability::probe::ProbeEvidence, Vec<u8>)> {
+    use crate::capability::probe::scan_probe_replies;
+    let deadline = deadline_after(budget);
+    let mut raw: Vec<u8> = Vec::new();
+    let mut buf = [0u8; READ_BUF];
+    while fd_readable_until(fd, deadline) {
+        // SAFETY: `buf` is a valid writable READ_BUF buffer; `fd` is a descriptor we hold.
+        let n = unsafe { libc::read(fd, buf.as_mut_ptr().cast(), READ_BUF) };
+        if n <= 0 {
+            break; // EOF, hangup or error: decide on what we have
+        }
+        raw.extend_from_slice(&buf[..n as usize]);
+        let scan = scan_probe_replies(&raw);
+        if scan.evidence.da1.is_some() {
+            // Sentinel seen: the reply burst is complete.
+            return Ok((scan.evidence, scan.input));
+        }
+    }
+    // Deadline (or EOF) with no sentinel: keep whatever evidence arrived, forward all input —
+    // the stray bytes and any incomplete trailing framing — and leave the verdict to the caller.
+    let scan = scan_probe_replies(&raw);
+    let mut seed = scan.input;
+    seed.extend_from_slice(&scan.incomplete_tail);
+    Ok((scan.evidence, seed))
 }
 
 /// Serialises tests across modules (here and e.g. `session`) that mutate the process-global
@@ -1173,6 +1289,61 @@ mod tests {
 
     const WATCHDOG: Duration = Duration::from_secs(5);
     const FIXED_SIZE: SizeFn = || Ok((100, 40));
+
+    /// A blocking pipe pair `(read, write)` standing in for the terminal's input descriptor, so
+    /// the probe driver can be driven with a scripted reply and no real tty.
+    fn probe_pipe() -> (RawFd, RawFd) {
+        let mut fds = [0 as RawFd; 2];
+        assert_eq!(unsafe { libc::pipe(fds.as_mut_ptr()) }, 0, "pipe");
+        (fds[0], fds[1])
+    }
+
+    fn write_scripted(fd: RawFd, bytes: &[u8]) {
+        let n = unsafe { libc::write(fd, bytes.as_ptr().cast(), bytes.len()) };
+        assert_eq!(n, bytes.len() as isize, "short write to the scripted terminal");
+    }
+
+    /// The probe reads a complete reply burst and, crucially, forwards a keystroke typed BEFORE
+    /// the DA1 sentinel rather than eating it — the active-probe slice's load-bearing invariant.
+    #[test]
+    fn probe_reads_the_reply_and_forwards_a_keystroke_typed_before_the_sentinel() {
+        let (rd, wr) = probe_pipe();
+        // A kitty-OK graphics reply, an Up-arrow keystroke, then the DA1 sentinel.
+        write_scripted(wr, b"\x1b_Gi=31;OK\x1b\\\x1b[A\x1b[?62;c");
+        let (evidence, seed) =
+            read_probe_reply_fd(rd, Duration::from_millis(200)).expect("probe read");
+        assert!(evidence.da1.is_some(), "the DA1 sentinel was seen");
+        assert!(evidence.kitty.is_some(), "the kitty graphics reply was parsed");
+        assert_eq!(
+            seed, b"\x1b[A",
+            "the Up arrow typed before the sentinel is forwarded, never eaten"
+        );
+        unsafe {
+            libc::close(wr);
+            libc::close(rd);
+        }
+    }
+
+    /// With no sentinel the probe stops at EOF (or the deadline), keeps whatever reply did arrive,
+    /// forwards the stray input, and leaves `da1` None so the caller keeps the capability Unknown.
+    #[test]
+    fn probe_without_a_sentinel_keeps_unknown_and_forwards_what_it_read() {
+        let (rd, wr) = probe_pipe();
+        write_scripted(wr, b"\x1b_Gi=31;OK\x1b\\X");
+        unsafe { libc::close(wr) }; // EOF, so the loop ends at once instead of waiting the budget
+        let (evidence, seed) =
+            read_probe_reply_fd(rd, Duration::from_millis(200)).expect("probe read");
+        assert!(
+            evidence.da1.is_none(),
+            "no sentinel: the caller leaves the capability Unknown"
+        );
+        assert!(
+            evidence.kitty.is_some(),
+            "the kitty reply that did arrive is still parsed"
+        );
+        assert_eq!(seed, b"X", "the stray keystroke is forwarded, not dropped");
+        unsafe { libc::close(rd) };
+    }
 
     /// A raw-mode pty pair: `(master, slave)`, both close-on-exec.
     fn pty() -> (OwnedFd, OwnedFd) {

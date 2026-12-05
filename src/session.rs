@@ -190,6 +190,13 @@ fn take_resident_images_best_effort() -> Vec<u32> {
     }
 }
 
+/// The active capability probe's deadline: a terminal that has not replied within this is treated
+/// as not answering, so the capability stays `Unknown` and the route falls back to cells. 200 ms
+/// (GOD, #475) is the max budget — it favours a slow or remote terminal over startup latency,
+/// because the safe floor ("no pixels") is never wrong, only less capable.
+#[cfg(unix)]
+const GRAPHICS_PROBE_BUDGET: std::time::Duration = std::time::Duration::from_millis(200);
+
 /// One captured output destination, shared only within a managed session's lifetime.
 /// On Unix this owns a duplicated kernel descriptor, not an fd-number identity guess.
 struct SessionEndpoint {
@@ -795,7 +802,45 @@ impl TerminalSession {
 
         self.enable_bracketed_paste_on(&mut self.output_writer())?;
 
+        // Active capability probe (kitty active-probe slice, #475): if the environment did not
+        // already settle kitty-graphics support, ask the terminal directly now that raw mode is
+        // on and the input terminal is acquired. One-shot, synchronous, bounded by
+        // GRAPHICS_PROBE_BUDGET; non-destructive; it forwards any startup keystroke it reads back
+        // into the input source, so it never eats input. It only ever extends detection
+        // (`Unknown` → resolved), never turning an env-set capability off.
+        #[cfg(unix)]
+        if self.capabilities.kitty_graphics == Capability::Unknown {
+            self.run_graphics_probe();
+        }
+
         Ok(())
+    }
+
+    /// Writes the capability-probe request and folds the terminal's reply into `capabilities`
+    /// (kitty active-probe slice). Best-effort: a write/read error or a non-answering terminal
+    /// simply leaves the capability `Unknown`. It only extends detection — [`with_probe`] keeps a
+    /// capability the environment already set and never turns one off.
+    #[cfg(unix)]
+    fn run_graphics_probe(&mut self) {
+        use crate::capability::probe::{decide, probe_request_bytes};
+        // The reply is read from the same descriptor identity the event loop uses; without a
+        // latched terminal source there is nothing to read from, so skip.
+        let Some(stdin_is_terminal) = crate::input::probe_terminal_source() else {
+            return;
+        };
+        {
+            let mut out = self.output_writer();
+            if out.write_all(probe_request_bytes()).is_err() || out.flush().is_err() {
+                return;
+            }
+        }
+        let Ok(evidence) =
+            crate::tty_source::read_probe_reply(GRAPHICS_PROBE_BUDGET, stdin_is_terminal)
+        else {
+            return;
+        };
+        let verdict = decide(&evidence, |k| std::env::var(k).ok());
+        self.capabilities = self.capabilities.with_probe(&verdict);
     }
 
     /// Takes the owner-thread panic hook's screen notice (#328). On `true` the hook has shown the

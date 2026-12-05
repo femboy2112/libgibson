@@ -763,6 +763,14 @@ fn resolve_input_source(latched: bool, probe_is_tty: impl FnOnce() -> bool) -> (
 /// read stdin, `Some(false)` to read `/dev/tty`, `None` for the portable crossterm path. An
 /// unlatched source is probed once and latches as stdin iff stdin is a terminal right now, so
 /// a later between-polls hangup cannot demote it.
+/// The latched input identity for the active capability probe, so it reads the terminal's reply
+/// from the same descriptor the event loop will: `Some(true)` = stdin, `Some(false)` = `/dev/tty`,
+/// `None` = not latched (the caller skips the probe). See [`latched_terminal_source`].
+#[cfg(unix)]
+pub(crate) fn probe_terminal_source() -> Option<bool> {
+    latched_terminal_source()
+}
+
 #[cfg(unix)]
 fn latched_terminal_source() -> Option<bool> {
     let state = TTY_SOURCE.load(Ordering::Acquire);
