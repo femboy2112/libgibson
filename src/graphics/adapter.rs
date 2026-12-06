@@ -332,12 +332,12 @@ fn adapt_tree(
                             BoxPlacement::Pixels { id, cells } => {
                                 // `None` background: use the plan's placeholder cells exactly, so
                                 // this box is byte-identical to the pre-seam pixel path. `Some(c)`:
-                                // fill the whole reserved `cols x rows` box with `c` and centre the
-                                // fitted (now `bg = c`) placeholder cells inside it, so the
-                                // aspect-fit letterbox margins carry `c` too rather than the
-                                // terminal default (seam #146). The keyless path has
-                                // `place == (cols, rows)`, so the centre offset is zero and the
-                                // fill is a no-op overlap — same bytes as the placeholder cells.
+                                // fill the whole reserved `cols x rows` box with `c` and lay the
+                                // fitted (now `bg = c`) placeholder cells at the top-left inside
+                                // it, so the aspect-fit margins carry `c` too rather than the
+                                // terminal default, without moving the body (seam #146 geometry
+                                // ruling). The keyless path has `place == (cols, rows)`, so the
+                                // fill is fully overlapped — same bytes as the placeholder cells.
                                 let surface = match background {
                                     None => cells,
                                     Some(c) => letterbox(id, place_cols, place_rows, cols, rows, c),
@@ -447,17 +447,19 @@ fn round_div(numerator: u64, divisor: u64) -> u64 {
 
 /// The pixel box for a keyed/keyless body **with a background** `c` (seam #146): a `box_cols x
 /// box_rows` surface — the whole reserved cell box — filled with `c`, with the `fit_cols x
-/// fit_rows` fitted placeholder cells (for image `id`, now carrying `bg = c`) composited centred
-/// inside it. The fill gives the aspect-fit letterbox margins the background `c` instead of the
-/// terminal default, and the centred fitted cells give the body itself `c` to composite its
-/// straight alpha over.
+/// fit_rows` fitted placeholder cells (for image `id`, now carrying `bg = c`) composited at the
+/// **top-left**. The fill gives the aspect-fit margins the background `c` instead of the terminal
+/// default, and the fitted cells give the body itself `c` to composite its straight alpha over.
 ///
-/// Centre, not top-left: a `Contain` fit letterboxes symmetrically, so a body narrower (or
-/// shorter) than its box sits in the middle with equal `c` margins either side — the natural
-/// reading of "letterbox". For a keyless box, `fit == box`, so the offset is `(0, 0)` and this is
-/// just the placeholder cells over a (fully covered) `c` fill. The placeholder cells carry their
-/// own row/column diacritics, so compositing the block at any offset is correct — the terminal
-/// maps each cell to its part of the image by the diacritics, never by screen position.
+/// Top-left, not centred (GOD geometry ruling, seam #146): turning on a background must change
+/// only the *colour* behind the body, never its *position*. The background-free path (which is
+/// the exact render the approved composition was signed off on) lays the fitted block at the box
+/// origin, so the fill is placed around it — right/bottom margins only — leaving the body
+/// byte-position-identical. Centring would shift the body within an approved frame for no visual
+/// gain: once `c` is the surrounding surface's own colour the margins are invisible anyway. For a
+/// keyless box `fit == box`, so the fill is fully overlapped and this is just the placeholder
+/// cells over a `c` ground. The placeholder cells carry their own row/column diacritics, so the
+/// terminal maps each to its part of the image by the diacritics, never by screen position.
 fn letterbox(
     id: u32,
     fit_cols: u16,
@@ -470,10 +472,8 @@ fn letterbox(
     let area = surface.area();
     surface.fill_rect(area, Cell::space(Style::new().bg(c)));
     let fitted = placeholder_cells(id, fit_cols, fit_rows, Some(c));
-    // Centre the fitted block; `fit <= box` always (the fit is clamped to the offered box), so
-    // the subtraction never underflows.
-    let off_x = (box_cols - fitted.width) / 2;
-    let off_y = (box_rows - fitted.height) / 2;
-    surface.blit_transparent_at(&fitted, off_x, off_y);
+    // Top-left: the fitted block sits at the box origin, exactly where the background-free path
+    // puts it, so the background never moves the body (only the surrounding margins gain `c`).
+    surface.blit_transparent_at(&fitted, 0, 0);
     surface
 }

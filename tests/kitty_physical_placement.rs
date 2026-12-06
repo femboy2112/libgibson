@@ -545,18 +545,41 @@ fn keyed_body_background_paints_placeholder_cells_and_letterbox_margins() {
         "the whole 14x12 fitted body is placeholder cells",
     );
 
-    // (ii) The 14-wide body is centred in the 40-wide box, so the top-left corner is a letterbox
-    //      margin: a blank cell carrying the background, never a placeholder.
+    // (ii) The body sits at the TOP-LEFT (GOD geometry ruling: a background changes only the
+    //      colour behind the body, never its position — the top-left origin is where the
+    //      background-free / approved-composition render puts it). So the 14-wide body occupies
+    //      columns 0..14 and the right margin is columns 14..40; both the body cells and the
+    //      margin cells carry the background.
     let corner = surface.get(0, 0).expect("corner cell");
+    assert!(
+        corner.glyph.grapheme.starts_with(PLACEHOLDER),
+        "the body is at the top-left origin (unmoved by the background)",
+    );
     assert_eq!(
         corner.style.bg,
         Some(STAGE_BG),
-        "the letterbox margin carries the background, not the terminal default",
+        "the top-left body cell carries the background",
     );
+
+    let last_body_col = surface.get(13, 0).expect("last fitted column");
     assert!(
-        !corner.glyph.grapheme.starts_with(PLACEHOLDER),
-        "the corner is a margin cell, not part of the body",
+        last_body_col.glyph.grapheme.starts_with(PLACEHOLDER),
+        "column 13 is still the body (the fitted block is 14 wide)",
     );
+
+    // The right margin (column 14 onward) is blank cells carrying the background, not placeholders.
+    for x in [14u16, 39] {
+        let margin = surface.get(x, 0).expect("right-margin cell");
+        assert!(
+            !margin.glyph.grapheme.starts_with(PLACEHOLDER),
+            "column {x} is a right-margin cell, not part of the body",
+        );
+        assert_eq!(
+            margin.style.bg,
+            Some(STAGE_BG),
+            "the right-margin cell at column {x} carries the background, not the terminal default",
+        );
+    }
 }
 
 #[test]
