@@ -2398,6 +2398,7 @@ mod kitty_teardown_tests {
             fallback: vec![empty_box()],
             key: None,
             fit: crate::node::FitIntent::Contain,
+            background: None,
         });
         n
     }

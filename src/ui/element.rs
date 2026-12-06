@@ -163,6 +163,9 @@ pub struct Element<A> {
     pub(crate) image_key: Option<crate::node::ImageKey>,
     /// [`pixel_image_keyed`]: how the body fits the measured rect; `Contain` otherwise.
     pub(crate) image_fit: crate::node::FitIntent,
+    /// [`Element::background`]: an optional background colour for a pixel-image box; `None`
+    /// otherwise (and on every non-pixel element, where it is inert). See [`Element::background`].
+    pub(crate) image_background: Option<crate::cell::Color>,
 }
 impl<A> Element<A> {
     fn new(kind: ElementKind) -> Self {
@@ -191,6 +194,7 @@ impl<A> Element<A> {
             source: None,
             image_key: None,
             image_fit: crate::node::FitIntent::Contain,
+            image_background: None,
         }
     }
     pub fn child(mut self, child: Self) -> Self {
@@ -359,6 +363,23 @@ impl<A> Element<A> {
         if let ElementKind::Input { placeholder, .. } = &mut self.kind {
             *placeholder = Some(value.into());
         }
+        self
+    }
+    /// Sets the background colour of a pixel-image box ([`pixel_image`] / [`pixel_image_keyed`]).
+    ///
+    /// This matters only on the kitty pixel route, where a body is a straight-alpha image
+    /// composited by the terminal: without a background the body composites over the terminal's
+    /// default (black on a bare terminal), so a transparent body shows a black box; with a
+    /// background `c` the placeholder cells — and the aspect-fit letterbox margins — carry `c`,
+    /// so the body composites over `c` and the reserved box is fully `c`. Pass the surrounding
+    /// surface's colour (e.g. the stage background) to make a letterboxed body sit flush.
+    ///
+    /// Like [`Element::placeholder`] it is a silent no-op on any other element kind (the colour is
+    /// simply never read); and like the rest of the seam it is **inert for the cell fallback** —
+    /// a terminal without kitty pixels renders byte-identically whether or not it is set. Unset
+    /// (the default) is exactly today's behaviour.
+    pub fn background(mut self, bg: crate::cell::Color) -> Self {
+        self.image_background = Some(bg);
         self
     }
     /// Append ordinary local substrate post-processing after semantic motion.
@@ -670,6 +691,10 @@ impl<A> Element<A> {
     /// The [`FitIntent`](crate::node::FitIntent) set by [`pixel_image_keyed`]; `Contain` otherwise.
     pub fn image_fit(&self) -> crate::node::FitIntent {
         self.image_fit
+    }
+    /// The background colour set by [`Element::background`]; `None` otherwise.
+    pub fn image_background(&self) -> Option<crate::cell::Color> {
+        self.image_background
     }
 }
 pub fn heading<A>(value: impl Into<String>) -> Element<A> {

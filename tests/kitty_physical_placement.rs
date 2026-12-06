@@ -15,7 +15,7 @@
 
 use gibson::graphics::adapter::{BoxRoute, PlacedImage, TerminalGraphicsAdapter};
 use gibson::graphics::frame::BoxFallback;
-use gibson::graphics::kitty::PLACEHOLDER;
+use gibson::graphics::kitty::{placeholder_cells, PLACEHOLDER};
 use gibson::graphics::metrics::PhysicalMetrics;
 use gibson::node::{Node, PixelSource};
 use gibson::raster::RgbaRaster;
@@ -438,4 +438,146 @@ fn keyed_fit_intent_round_trips_into_placement() {
         .expect("pixel_source present");
     assert_eq!(ps.key, Some(ImageKey(9)));
     assert_eq!(ps.fit, FitIntent::PortraitCrop { focus });
+}
+
+// -------------------------------------------------------------------------------------------------
+// 8. Background (seam #146 black-box fix): a straight-alpha body composites over the terminal
+//    default (black on a bare terminal) unless the box carries a background. With a background the
+//    placeholder cells AND the aspect-fit letterbox margins carry it; WITHOUT one the emitted
+//    pixel surface is byte-identical to the pre-seam placeholder cells (no regression).
+// -------------------------------------------------------------------------------------------------
+
+/// The stage background Minerva passes into `.background()` for the avatar (#100A1D).
+const STAGE_BG: gibson::cell::Color = gibson::cell::Color::Rgb(0x10, 0x0A, 0x1D);
+
+fn metric_960x576() -> PhysicalMetrics {
+    PhysicalMetrics::from_window_size((960, 576), (80, 24))
+}
+
+/// A keyed `pixel_image` with a background, lowered into the 40x12 box on an 80x24 frame.
+fn compile_keyed_bg(
+    source: &Arc<RgbaRaster>,
+    key: ImageKey,
+    fit: FitIntent,
+    bg: gibson::cell::Color,
+) -> Compiled<()> {
+    let tree = column::<()>()
+        .width(80)
+        .height(24)
+        .child(pixel_image_keyed(Arc::clone(source), (40, 12), key, fit).background(bg));
+    let mut ui: UiRuntime<()> = UiRuntime::new(skins::SWISS_SIGNAL);
+    ui.frame(
+        &tree,
+        UiEnvironment {
+            width: 80,
+            height: 24,
+            ..Default::default()
+        },
+        Duration::ZERO,
+    )
+    .expect("compile frame")
+}
+
+/// The raster surface the adapter placed the (single) pixel box into.
+fn placed_surface(node: &Node) -> &gibson::surface::Surface {
+    pixel_box(node)
+        .expect("pixel_source on the tree")
+        .children
+        .iter()
+        .find_map(|c| match &c.kind {
+            NodeKind::Raster { surface } => Some(surface.as_ref()),
+            _ => None,
+        })
+        .expect("a placed raster surface")
+}
+
+#[test]
+fn keyed_body_background_paints_placeholder_cells_and_letterbox_margins() {
+    let source = body(MASTER_W, MASTER_H);
+    let mut compiled = compile_keyed_bg(&source, ImageKey(100), FitIntent::Contain, STAGE_BG);
+    let mut adapter = TerminalGraphicsAdapter::new();
+    adapter.set_physical_metrics(Some(metric_960x576()));
+
+    adapt_pixels(&mut adapter, &mut compiled.node);
+    let placed = adapter.last_placement().expect("placed");
+    // Same geometry as the no-background case: a 14x12 body fitted inside the 40x12 reserved box.
+    assert_eq!(placed.cell_box, (14, 12));
+    assert_eq!(placed.available_cells, (40, 12));
+
+    let surface = placed_surface(&compiled.node);
+    // With a background the placed surface is the WHOLE reserved box (40x12), so the letterbox
+    // margins exist as real cells that can carry the background.
+    assert_eq!(
+        (surface.width, surface.height),
+        (40, 12),
+        "the reserved box is filled, not just the fitted 14x12 grid",
+    );
+
+    // (i) Every placeholder cell carries bg = c, and still carries the image id in fg (the
+    //     background never disturbs the id the terminal reads from the cell colour).
+    let want_fg = gibson::cell::Color::Rgb(
+        (placed.id >> 16) as u8,
+        (placed.id >> 8) as u8,
+        placed.id as u8,
+    );
+    let mut placeholder_cells_seen = 0u32;
+    for y in 0..surface.height {
+        for x in 0..surface.width {
+            let cell = surface.get(x, y).expect("cell in range");
+            if cell.glyph.grapheme.starts_with(PLACEHOLDER) {
+                placeholder_cells_seen += 1;
+                assert_eq!(
+                    cell.style.bg,
+                    Some(STAGE_BG),
+                    "placeholder cell at ({x},{y}) carries the background",
+                );
+                assert_eq!(
+                    cell.style.fg,
+                    Some(want_fg),
+                    "placeholder cell at ({x},{y}) keeps the image id in fg",
+                );
+            }
+        }
+    }
+    assert_eq!(
+        placeholder_cells_seen,
+        14 * 12,
+        "the whole 14x12 fitted body is placeholder cells",
+    );
+
+    // (ii) The 14-wide body is centred in the 40-wide box, so the top-left corner is a letterbox
+    //      margin: a blank cell carrying the background, never a placeholder.
+    let corner = surface.get(0, 0).expect("corner cell");
+    assert_eq!(
+        corner.style.bg,
+        Some(STAGE_BG),
+        "the letterbox margin carries the background, not the terminal default",
+    );
+    assert!(
+        !corner.glyph.grapheme.starts_with(PLACEHOLDER),
+        "the corner is a margin cell, not part of the body",
+    );
+}
+
+#[test]
+fn keyed_body_without_background_is_byte_identical_to_the_plan_cells() {
+    let source = body(MASTER_W, MASTER_H);
+    let mut compiled = compile_keyed(&source, ImageKey(101), FitIntent::Contain);
+    let mut adapter = TerminalGraphicsAdapter::new();
+    adapter.set_physical_metrics(Some(metric_960x576()));
+
+    adapt_pixels(&mut adapter, &mut compiled.node);
+    let placed = adapter.last_placement().expect("placed");
+    assert_eq!(placed.cell_box, (14, 12));
+
+    // With NO background set, the placed surface is EXACTLY the plan's background-free placeholder
+    // cells — the 14x12 fitted grid at full size, no reserved-box fill, no bg on any cell. This is
+    // the whole no-regression promise: an existing consumer that never calls `.background()` emits
+    // byte-for-byte the pre-seam pixel surface.
+    let surface = placed_surface(&compiled.node);
+    let expected = placeholder_cells(placed.id, placed.cell_box.0, placed.cell_box.1, None);
+    assert_eq!(
+        *surface, expected,
+        "the no-background pixel surface is unchanged by the background seam",
+    );
 }

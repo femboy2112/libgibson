@@ -238,7 +238,12 @@ impl KittyFramePlan {
         self.frame_sizes.insert(id, size);
         BoxPlacement::Pixels {
             id,
-            cells: placeholder_cells(id, size.0, size.1),
+            // The plan builds the structural (background-free) placeholder cells; an optional box
+            // background is a cosmetic concern of the terminal adapter, which alone knows the
+            // reserved cell box and the body's fitted sub-box (the letterbox), so it applies the
+            // background and the margin fill there (seam #146). Keeping it out of the plan leaves
+            // this residency/upload engine — and its `tests/kitty_frame_plan.rs` pins — untouched.
+            cells: placeholder_cells(id, size.0, size.1, None),
         }
     }
 

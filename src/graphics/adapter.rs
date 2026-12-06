@@ -13,12 +13,15 @@
 
 use super::frame::{BoxFallback, BoxPlacement, KittyFramePlan};
 use super::kitty::{
-    pixel_route, CacheLimits, FallbackReason, ImageCache, PixelRoute, MAX_PLACEHOLDER_DIM,
+    pixel_route, placeholder_cells, CacheLimits, FallbackReason, ImageCache, PixelRoute,
+    MAX_PLACEHOLDER_DIM,
 };
 use super::metrics::PhysicalMetrics;
 use crate::capability::{Capability, ColorDepth};
+use crate::cell::{Cell, Color, Style};
 use crate::node::{FitIntent, ImageKey, Node};
 use crate::raster::RgbaRaster;
+use crate::surface::Surface;
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
@@ -280,16 +283,19 @@ fn adapt_tree(
     // Extract everything needed from the (never-removed) `pixel_source` as owned values up front;
     // the immutable borrow ends with the `map` (NLL), leaving `node.children` free to rewrite
     // below. `fallback` is moved into at most one of the mutually-exclusive arms.
-    if let Some((raster, cols, rows, fallback, key, fit)) = node.pixel_source.as_ref().map(|ps| {
-        (
-            Arc::clone(&ps.raster),
-            ps.cols,
-            ps.rows,
-            ps.fallback.clone(),
-            ps.key,
-            ps.fit,
-        )
-    }) {
+    if let Some((raster, cols, rows, fallback, key, fit, background)) =
+        node.pixel_source.as_ref().map(|ps| {
+            (
+                Arc::clone(&ps.raster),
+                ps.cols,
+                ps.rows,
+                ps.fallback.clone(),
+                ps.key,
+                ps.fit,
+                ps.background,
+            )
+        })
+    {
         match route {
             PixelRoute::Fallback(reason) => {
                 node.children = fallback;
@@ -324,7 +330,19 @@ fn adapt_tree(
                     Some((place_cols, place_rows, sampled)) => {
                         match plan.place(cache, &raster, place_cols, place_rows) {
                             BoxPlacement::Pixels { id, cells } => {
-                                node.children = vec![Node::raster(cells)];
+                                // `None` background: use the plan's placeholder cells exactly, so
+                                // this box is byte-identical to the pre-seam pixel path. `Some(c)`:
+                                // fill the whole reserved `cols x rows` box with `c` and centre the
+                                // fitted (now `bg = c`) placeholder cells inside it, so the
+                                // aspect-fit letterbox margins carry `c` too rather than the
+                                // terminal default (seam #146). The keyless path has
+                                // `place == (cols, rows)`, so the centre offset is zero and the
+                                // fill is a no-op overlap — same bytes as the placeholder cells.
+                                let surface = match background {
+                                    None => cells,
+                                    Some(c) => letterbox(id, place_cols, place_rows, cols, rows, c),
+                                };
+                                node.children = vec![Node::raster(surface)];
                                 // Readback only for a keyed body (`sampled` is `Some`); a keyless
                                 // box carries none.
                                 if let (Some(key), Some(sampled_px)) = (key, sampled) {
@@ -425,4 +443,37 @@ fn fit_box(
 /// Integer division rounded to nearest (ties up). `divisor` is nonzero at every call site.
 fn round_div(numerator: u64, divisor: u64) -> u64 {
     (numerator + divisor / 2) / divisor
+}
+
+/// The pixel box for a keyed/keyless body **with a background** `c` (seam #146): a `box_cols x
+/// box_rows` surface — the whole reserved cell box — filled with `c`, with the `fit_cols x
+/// fit_rows` fitted placeholder cells (for image `id`, now carrying `bg = c`) composited centred
+/// inside it. The fill gives the aspect-fit letterbox margins the background `c` instead of the
+/// terminal default, and the centred fitted cells give the body itself `c` to composite its
+/// straight alpha over.
+///
+/// Centre, not top-left: a `Contain` fit letterboxes symmetrically, so a body narrower (or
+/// shorter) than its box sits in the middle with equal `c` margins either side — the natural
+/// reading of "letterbox". For a keyless box, `fit == box`, so the offset is `(0, 0)` and this is
+/// just the placeholder cells over a (fully covered) `c` fill. The placeholder cells carry their
+/// own row/column diacritics, so compositing the block at any offset is correct — the terminal
+/// maps each cell to its part of the image by the diacritics, never by screen position.
+fn letterbox(
+    id: u32,
+    fit_cols: u16,
+    fit_rows: u16,
+    box_cols: u16,
+    box_rows: u16,
+    c: Color,
+) -> Surface {
+    let mut surface = Surface::new(box_cols, box_rows);
+    let area = surface.area();
+    surface.fill_rect(area, Cell::space(Style::new().bg(c)));
+    let fitted = placeholder_cells(id, fit_cols, fit_rows, Some(c));
+    // Centre the fitted block; `fit <= box` always (the fit is clamped to the offered box), so
+    // the subtraction never underflows.
+    let off_x = (box_cols - fitted.width) / 2;
+    let off_y = (box_rows - fitted.height) / 2;
+    surface.blit_transparent_at(&fitted, off_x, off_y);
+    surface
 }

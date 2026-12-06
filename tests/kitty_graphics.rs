@@ -355,7 +355,7 @@ fn red_rowcolumn_diacritic_table_head_and_end() {
 #[allow(clippy::needless_range_loop)] // r and c are also the cell coordinates
 fn red_placeholder_cell_carries_row_and_column_diacritics_and_id_in_fg() {
     let id = 42u32;
-    let s = placeholder_cells(id, 3, 2);
+    let s = placeholder_cells(id, 3, 2, None);
     assert_eq!((s.width, s.height), (3, 2));
     for r in 0..2usize {
         for c in 0..3usize {
@@ -390,7 +390,7 @@ fn red_placeholder_fg_packs_the_24_bit_id_big_endian() {
         (MAX_IMAGE_ID, (255, 255, 255)),
         (0x12_34_00, (0x12, 0x34, 0)),
     ] {
-        let s = placeholder_cells(id, 1, 1);
+        let s = placeholder_cells(id, 1, 1, None);
         assert_eq!(
             s.get(0, 0).unwrap().style.fg,
             Some(Color::Rgb(rgb.0, rgb.1, rgb.2)),
@@ -408,7 +408,7 @@ fn red_placeholder_cells_equal_the_independent_oracle() {
         (9, 24, 24),
     ] {
         assert_eq!(
-            placeholder_cells(id, cols, rows),
+            placeholder_cells(id, cols, rows, None),
             oracle_cells(id, cols, rows),
             "id {id} {cols}x{rows}"
         );
@@ -417,7 +417,7 @@ fn red_placeholder_cells_equal_the_independent_oracle() {
 
 #[test]
 fn red_placeholder_box_is_clamped_to_the_diacritic_table() {
-    let s = placeholder_cells(5, MAX_PLACEHOLDER_DIM + 1, 2);
+    let s = placeholder_cells(5, MAX_PLACEHOLDER_DIM + 1, 2, None);
     assert_eq!(s.width, MAX_PLACEHOLDER_DIM);
     assert_eq!(s.height, 2);
 }
@@ -660,7 +660,7 @@ fn green_forced_hash_collision_gets_distinct_ids_and_each_shows_its_own_pixels()
     assert_eq!((ia2, ib2), (ia, ib), "each raster keeps its own id");
     assert!(ua2.is_none() && ub2.is_none(), "no re-upload");
     for id in [ia, ib] {
-        let cells = placeholder_cells(id, 1, 1);
+        let cells = placeholder_cells(id, 1, 1, None);
         assert_eq!(cells.get(0, 0).unwrap().style.fg, Some(id_color(id)));
     }
     // The probe is deterministic: a fresh cache sees the same ids in the same order.
@@ -806,7 +806,12 @@ fn run_occlusion(sprite: &Surface) {
 
 #[test]
 fn red_modal_over_stub_sprite_occludes_and_restores_exactly() {
-    run_occlusion(&placeholder_cells(SPRITE_ID, SPRITE_COLS, SPRITE_ROWS));
+    run_occlusion(&placeholder_cells(
+        SPRITE_ID,
+        SPRITE_COLS,
+        SPRITE_ROWS,
+        None,
+    ));
 }
 
 #[test]
@@ -844,7 +849,12 @@ fn run_clip(sprite: &Surface) {
 
 #[test]
 fn red_clipped_stub_sprite_keeps_absolute_row_and_column_diacritics() {
-    run_clip(&placeholder_cells(SPRITE_ID, SPRITE_COLS, SPRITE_ROWS));
+    run_clip(&placeholder_cells(
+        SPRITE_ID,
+        SPRITE_COLS,
+        SPRITE_ROWS,
+        None,
+    ));
 }
 
 #[test]
@@ -858,8 +868,8 @@ fn guard_clipped_oracle_sprite_keeps_absolute_row_and_column_diacritics() {
 #[test]
 fn red_pose_switch_by_id_changes_only_the_foreground_of_each_cell() {
     let (ida, idb) = (1000u32, 2000u32);
-    let a = placeholder_cells(ida, SPRITE_COLS, SPRITE_ROWS);
-    let b = placeholder_cells(idb, SPRITE_COLS, SPRITE_ROWS);
+    let a = placeholder_cells(ida, SPRITE_COLS, SPRITE_ROWS, None);
+    let b = placeholder_cells(idb, SPRITE_COLS, SPRITE_ROWS, None);
     for (ca, cb) in a.cells.iter().zip(&b.cells) {
         assert_eq!(
             ca.glyph, cb.glyph,
@@ -927,7 +937,12 @@ fn two_frames(sprite: &Surface) {
 
 #[test]
 fn red_unchanged_stub_placeholder_frame_emits_zero_bytes_the_second_time() {
-    two_frames(&placeholder_cells(SPRITE_ID, SPRITE_COLS, SPRITE_ROWS));
+    two_frames(&placeholder_cells(
+        SPRITE_ID,
+        SPRITE_COLS,
+        SPRITE_ROWS,
+        None,
+    ));
 }
 
 /// GREEN today: the existing renderer already writes hand-built placeholder cells and skips them

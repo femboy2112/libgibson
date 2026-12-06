@@ -135,13 +135,24 @@ pub fn rowcolumn_diacritic(n: u16) -> Option<char> {
 
 /// A `cols x rows` surface of placeholder cells for image `id`. The cell at `(c, r)` holds
 /// U+10EEEE + the row-`r` diacritic + the column-`c` diacritic, with foreground
-/// `Color::Rgb(id >> 16, id >> 8, id)` and no other style. Both diacritics are always written
-/// (never inferred), so a cell is correct on its own wherever the diff or a clip puts it.
-/// `cols` and `rows` are clamped to [`MAX_PLACEHOLDER_DIM`].
-pub fn placeholder_cells(id: u32, cols: u16, rows: u16) -> Surface {
+/// `Color::Rgb(id >> 16, id >> 8, id)`. Both diacritics are always written (never inferred), so a
+/// cell is correct on its own wherever the diff or a clip puts it. `cols` and `rows` are clamped
+/// to [`MAX_PLACEHOLDER_DIM`].
+///
+/// `bg` is the optional cell background (kitty living-stage seam, `femboy2112/libgibson#146`):
+/// `None` adds no background, so the style is foreground-only — **byte-identical to the
+/// pre-seam placeholder cell** and to every keyless caller. `Some(c)` adds `bg = c`, so where the
+/// resident image is transparent the terminal composites it over `c` instead of the terminal's
+/// default background (black on a bare terminal). The fg carries the image id either way, so the
+/// background never disturbs the id the terminal reads from the cell colour.
+pub fn placeholder_cells(id: u32, cols: u16, rows: u16, bg: Option<Color>) -> Surface {
     let cols = cols.min(MAX_PLACEHOLDER_DIM);
     let rows = rows.min(MAX_PLACEHOLDER_DIM);
-    let style = Style::new().fg(Color::Rgb((id >> 16) as u8, (id >> 8) as u8, id as u8));
+    let fg = Style::new().fg(Color::Rgb((id >> 16) as u8, (id >> 8) as u8, id as u8));
+    let style = match bg {
+        Some(c) => fg.bg(c),
+        None => fg,
+    };
     let mut surface = Surface::new(cols, rows);
     for r in 0..rows {
         for c in 0..cols {
