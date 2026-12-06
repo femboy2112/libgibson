@@ -442,6 +442,14 @@ pub struct TerminalSession {
     /// and a non-answering terminal leaves `kitty_graphics` `Unknown` (the safe cells floor), so
     /// without this latch the probe would re-fire — and re-read input — on every poll.
     graphics_probe_attempted: bool,
+    /// The most recent measured physical window metrics (pixel size and pixels-per-cell),
+    /// refreshed each frame from `crossterm::terminal::window_size` before the graphics adapt,
+    /// and pushed onto the adapter so a keyed body is fitted into the measured rectangle (kitty
+    /// living-stage seam, `femboy2112/libgibson#146`). `None` until the first refresh, on a
+    /// headless/non-interactive session, or when the terminal does not report pixel size — in
+    /// which case a keyed body keeps its truthful cell fallback. Carried separately from the
+    /// legacy cell geometry; the two are never conflated.
+    physical_metrics: Option<crate::graphics::metrics::PhysicalMetrics>,
 }
 
 impl TerminalSession {
@@ -516,6 +524,7 @@ impl TerminalSession {
             graphics: crate::graphics::adapter::TerminalGraphicsAdapter::new(),
             graphics_registered: std::collections::BTreeSet::new(),
             graphics_probe_attempted: false,
+            physical_metrics: None,
         };
 
         drop(output_lock);
@@ -575,6 +584,7 @@ impl TerminalSession {
             graphics: crate::graphics::adapter::TerminalGraphicsAdapter::new(),
             graphics_registered: std::collections::BTreeSet::new(),
             graphics_probe_attempted: false,
+            physical_metrics: None,
         }
     }
 
@@ -605,6 +615,12 @@ impl TerminalSession {
         root: &mut crate::Node,
         force: bool,
     ) -> crate::graphics::adapter::RouteReport {
+        // Measure the physical viewport for this frame and push it onto the adapter BEFORE the
+        // route runs, so a keyed body is fitted into the measured rectangle (seam #146). A
+        // refresh every rendered frame (not only on resize) also catches a font zoom that
+        // changes pixels-per-cell without changing the cell grid. It emits no bytes and reads a
+        // cheap `TIOCGWINSZ`, so quiet-idle is unaffected: unchanged metrics place the same box.
+        self.refresh_physical_metrics();
         let cap = self.capabilities.kitty_graphics;
         let depth = self.capabilities.color_depth;
         // A headless session is a virtual terminal with no meaningful process env for the
@@ -642,6 +658,41 @@ impl TerminalSession {
     pub(crate) fn reset_graphics(&mut self) {
         self.graphics.reset();
         self.graphics_registered.clear();
+    }
+
+    /// Re-measures the physical window (pixel size and pixels-per-cell) and pushes it onto the
+    /// graphics adapter, for this frame's keyed-body placement (seam #146). A headless or
+    /// non-interactive session, and a terminal that does not report a pixel size, leave the
+    /// metric `None`/degenerate, so a keyed body keeps its truthful cell fallback. Called at the
+    /// top of [`adapt_graphics`](Self::adapt_graphics); separate so a resize/zoom path can force
+    /// it too.
+    pub(crate) fn refresh_physical_metrics(&mut self) {
+        let metrics = if self.headless || !self.is_tty {
+            None
+        } else {
+            crossterm::terminal::window_size().ok().map(|ws| {
+                crate::graphics::metrics::PhysicalMetrics::from_window_size(
+                    (ws.width, ws.height),
+                    (ws.columns, ws.rows),
+                )
+            })
+        };
+        self.physical_metrics = metrics;
+        self.graphics.set_physical_metrics(metrics);
+    }
+
+    /// The physical window metrics measured for the most recent frame, or `None` before the
+    /// first frame / on a session with no measurable pixel viewport. A pull accessor for an
+    /// application that wants to inspect the measured geometry (seam #146).
+    pub fn physical_metrics(&self) -> Option<crate::graphics::metrics::PhysicalMetrics> {
+        self.physical_metrics
+    }
+
+    /// Readback for the most recently placed keyed body this frame: what image id it resolved
+    /// to, the placeholder cell box chosen, and the master vs. sampled pixel sizes (seam #146
+    /// READBACK). `None` when no keyed body was placed as pixels in the last frame.
+    pub fn last_placement(&self) -> Option<crate::graphics::adapter::PlacedImage> {
+        self.graphics.last_placement()
     }
 
     /// Convenience: override color depth while keeping other capabilities.
@@ -2345,6 +2396,8 @@ mod kitty_teardown_tests {
             cols: 40,
             rows: 12,
             fallback: vec![empty_box()],
+            key: None,
+            fit: crate::node::FitIntent::Contain,
         });
         n
     }

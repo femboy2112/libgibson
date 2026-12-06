@@ -27,6 +27,14 @@ pub enum BoxFallback {
     SizeConflict,
     /// The box has zero columns or zero rows.
     EmptyBox,
+    /// A keyed body asked for physical (measured-rectangle) placement, but no usable physical
+    /// metric was available this frame — the terminal reported no pixel size, or none was
+    /// measured yet (a degenerate [`PhysicalMetrics`](super::metrics::PhysicalMetrics)). The box
+    /// keeps its truthful cell fallback rather than place against an invented rectangle (kitty
+    /// living-stage seam, `femboy2112/libgibson#146`; issue #146's "truthful fallback"). A
+    /// keyless pixel box never takes this path — it is cell-space by definition and ignores
+    /// metrics.
+    NoMetrics,
     /// This frame's upload-byte budget ([`CacheLimits::max_frame_bytes`](super::kitty::CacheLimits::max_frame_bytes))
     /// is already spent by earlier uploads, so this fresh upload is deferred to a later frame;
     /// the box keeps the cell encoder this frame. The cache is left untouched, so the next frame

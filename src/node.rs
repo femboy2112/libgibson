@@ -215,6 +215,35 @@ pub enum NodeKind {
 /// terminal adapter reads it on the lowered frame to decide, per box, whether to
 /// paint kitty placeholder cells (pixels) or leave the fitted cells (fallback);
 /// `cols`/`rows` are the box the fallback reserved, so the two share one layout.
+/// A consumer-owned, author-declared identity for a pixel-image body across frames
+/// (kitty living-stage seam, `femboy2112/libgibson#146`). A `u32` because the whole
+/// image-id space (cache ids, APC ids, the plan's `BTreeMap`s) is a 24-bit `u32` already.
+///
+/// On the hot path the renderer may treat a resident, unchanged key as identity and skip
+/// re-hashing and the full byte-compare of the source raster, on the author's promise that
+/// the same key always carries the same pixels (a debug build asserts the promise held).
+/// Keyless callers (`None` on [`PixelSource`]) keep the content-hash identity of the image
+/// cache, which already makes a resize a cache hit, so the key is a performance optimization,
+/// not a correctness requirement.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct ImageKey(pub u32);
+
+/// How an approved body is fitted into the measured physical rectangle (kitty living-stage
+/// seam, `femboy2112/libgibson#146`). The renderer owns the placement math; this is the
+/// author's declared intent, never guessed from the pixels.
+#[derive(Clone, Copy, Debug, PartialEq, Default)]
+#[non_exhaustive]
+pub enum FitIntent {
+    /// Uniform scale, whole body visible, no crop — the avatar default.
+    #[default]
+    Contain,
+    /// Uniform scale that fills the rectangle, cropping the overflow.
+    Cover,
+    /// A tight upper-body / portrait crop around `focus`, in normalized source space
+    /// `(x, y)` in `[0.0, 1.0]`, `(0.0, 0.0)` = top-left — resolution-independent.
+    PortraitCrop { focus: (f32, f32) },
+}
+
 #[derive(Debug, Clone)]
 pub struct PixelSource {
     /// The caller's straight-alpha source, shared so cloning a node is cheap.
@@ -230,6 +259,11 @@ pub struct PixelSource {
     /// adapter must be able to swap back to cells (design section 9 rule 2) without the source
     /// tree being recompiled.
     pub fallback: Vec<Node>,
+    /// Consumer-declared identity for this body across frames, or `None` for a keyless
+    /// caller (content-hash identity). See [`ImageKey`].
+    pub key: Option<ImageKey>,
+    /// How the body is fitted into the measured physical rectangle. See [`FitIntent`].
+    pub fit: FitIntent,
 }
 
 /// A node in the declarative UI render tree.

@@ -10,3 +10,4 @@ pub mod adapter;
 pub mod frame;
 pub mod kitty;
 mod kitty_diacritics;
+pub mod metrics;

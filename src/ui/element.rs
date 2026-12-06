@@ -159,6 +159,10 @@ pub struct Element<A> {
     pub(crate) effects: Vec<SurfaceFx>,
     /// Full-resolution source kept by [`pixel_image`]; `None` for every other element.
     pub(crate) source: Option<Arc<crate::raster::RgbaRaster>>,
+    /// [`pixel_image_keyed`]: the consumer's stable key for this body; `None` otherwise.
+    pub(crate) image_key: Option<crate::node::ImageKey>,
+    /// [`pixel_image_keyed`]: how the body fits the measured rect; `Contain` otherwise.
+    pub(crate) image_fit: crate::node::FitIntent,
 }
 impl<A> Element<A> {
     fn new(kind: ElementKind) -> Self {
@@ -185,6 +189,8 @@ impl<A> Element<A> {
             layout: Layout::default(),
             effects: vec![],
             source: None,
+            image_key: None,
+            image_fit: crate::node::FitIntent::Contain,
         }
     }
     pub fn child(mut self, child: Self) -> Self {
@@ -635,10 +641,35 @@ pub fn pixel_image<A>(source: Arc<crate::raster::RgbaRaster>, max: (u16, u16)) -
     element.source = Some(source);
     element
 }
+/// [`pixel_image`] with a consumer-declared [`ImageKey`](crate::node::ImageKey) and
+/// [`FitIntent`](crate::node::FitIntent) for the kitty living-stage physical-placement route
+/// (`femboy2112/libgibson#146`). `key` is the body's stable identity across frames (hot-path
+/// cache identity); `fit` is how the body is fitted into the measured physical rectangle.
+/// Lowering carries both onto the box's [`PixelSource`](crate::node::PixelSource); they are
+/// inert for layout and for the cell fallback, which stays byte-identical to [`pixel_image`].
+pub fn pixel_image_keyed<A>(
+    source: Arc<crate::raster::RgbaRaster>,
+    max: (u16, u16),
+    key: crate::node::ImageKey,
+    fit: crate::node::FitIntent,
+) -> Element<A> {
+    let mut element = pixel_image(source, max);
+    element.image_key = Some(key);
+    element.image_fit = fit;
+    element
+}
 impl<A> Element<A> {
     /// The full-resolution source kept by [`pixel_image`]; `None` for every other element.
     pub fn image_source(&self) -> Option<&Arc<crate::raster::RgbaRaster>> {
         self.source.as_ref()
+    }
+    /// The [`ImageKey`](crate::node::ImageKey) set by [`pixel_image_keyed`]; `None` otherwise.
+    pub fn image_key(&self) -> Option<crate::node::ImageKey> {
+        self.image_key
+    }
+    /// The [`FitIntent`](crate::node::FitIntent) set by [`pixel_image_keyed`]; `Contain` otherwise.
+    pub fn image_fit(&self) -> crate::node::FitIntent {
+        self.image_fit
     }
 }
 pub fn heading<A>(value: impl Into<String>) -> Element<A> {

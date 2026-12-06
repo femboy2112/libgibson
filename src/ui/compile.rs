@@ -715,6 +715,8 @@ fn lower_role<A>(
                         cols,
                         rows,
                         fallback,
+                        key: el.image_key(),
+                        fit: el.image_fit(),
                     });
                 }
             }

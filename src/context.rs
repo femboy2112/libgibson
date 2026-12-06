@@ -166,6 +166,21 @@ impl Context {
         self.session.capabilities()
     }
 
+    /// The physical window metrics (pixel size and pixels-per-cell) measured for the most recent
+    /// frame, or `None` before the first frame or on a terminal that reports no pixel size (kitty
+    /// living-stage seam, `femboy2112/libgibson#146`). A pull accessor: the renderer measures and
+    /// pushes these each frame; applications never set them.
+    pub fn physical_metrics(&self) -> Option<crate::graphics::metrics::PhysicalMetrics> {
+        self.session.physical_metrics()
+    }
+
+    /// Readback for the most recently placed keyed body: the image id, the placeholder cell box,
+    /// and the master vs. sampled pixel sizes (seam #146 READBACK). `None` when no keyed body was
+    /// placed as pixels in the last frame.
+    pub fn last_placement(&self) -> Option<crate::graphics::adapter::PlacedImage> {
+        self.session.last_placement()
+    }
+
     /// Selects how an inline live region is re-established after a terminal resize (#403).
     ///
     /// The default, [`InlineResizePolicy::PreserveAbove`](crate::InlineResizePolicy::PreserveAbove),
