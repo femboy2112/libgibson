@@ -18,10 +18,8 @@ use super::kitty::{
 };
 use super::metrics::PhysicalMetrics;
 use crate::capability::{Capability, ColorDepth};
-use crate::cell::{Cell, Color, Style};
 use crate::node::{FitIntent, ImageKey, Node};
 use crate::raster::RgbaRaster;
-use crate::surface::Surface;
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
@@ -283,7 +281,7 @@ fn adapt_tree(
     // Extract everything needed from the (never-removed) `pixel_source` as owned values up front;
     // the immutable borrow ends with the `map` (NLL), leaving `node.children` free to rewrite
     // below. `fallback` is moved into at most one of the mutually-exclusive arms.
-    if let Some((raster, cols, rows, fallback, key, fit, background)) =
+    if let Some((raster, cols, rows, fallback, key, fit, show_through)) =
         node.pixel_source.as_ref().map(|ps| {
             (
                 Arc::clone(&ps.raster),
@@ -292,7 +290,7 @@ fn adapt_tree(
                 ps.fallback.clone(),
                 ps.key,
                 ps.fit,
-                ps.background,
+                ps.show_through,
             )
         })
     {
@@ -330,17 +328,19 @@ fn adapt_tree(
                     Some((place_cols, place_rows, sampled)) => {
                         match plan.place(cache, &raster, place_cols, place_rows) {
                             BoxPlacement::Pixels { id, cells } => {
-                                // `None` background: use the plan's placeholder cells exactly, so
-                                // this box is byte-identical to the pre-seam pixel path. `Some(c)`:
-                                // fill the whole reserved `cols x rows` box with `c` and lay the
-                                // fitted (now `bg = c`) placeholder cells at the top-left inside
-                                // it, so the aspect-fit margins carry `c` too rather than the
-                                // terminal default, without moving the body (seam #146 geometry
-                                // ruling). The keyless path has `place == (cols, rows)`, so the
-                                // fill is fully overlapped — same bytes as the placeholder cells.
-                                let surface = match background {
-                                    None => cells,
-                                    Some(c) => letterbox(id, place_cols, place_rows, cols, rows, c),
+                                // Show-through (seam #146): emit the fitted block as keep-dest-bg
+                                // placeholder cells and place ONLY that block — no reserved-box
+                                // fill, no letterbox — so the aspect-fit margins stay the stage's
+                                // own shimmer (the `cols x rows` box's untouched cells) and the
+                                // body composites its straight alpha over whatever the stage
+                                // painted under each cell, not a flat colour. Without it, the
+                                // plan's placeholder cells are used exactly — byte-identical to the
+                                // pre-seam pixel path, so any keyless / non-stage consumer is
+                                // unaffected and composites over the terminal default as before.
+                                let surface = if show_through {
+                                    placeholder_cells(id, place_cols, place_rows, true)
+                                } else {
+                                    cells
                                 };
                                 node.children = vec![Node::raster(surface)];
                                 // Readback only for a keyed body (`sampled` is `Some`); a keyless
@@ -443,37 +443,4 @@ fn fit_box(
 /// Integer division rounded to nearest (ties up). `divisor` is nonzero at every call site.
 fn round_div(numerator: u64, divisor: u64) -> u64 {
     (numerator + divisor / 2) / divisor
-}
-
-/// The pixel box for a keyed/keyless body **with a background** `c` (seam #146): a `box_cols x
-/// box_rows` surface — the whole reserved cell box — filled with `c`, with the `fit_cols x
-/// fit_rows` fitted placeholder cells (for image `id`, now carrying `bg = c`) composited at the
-/// **top-left**. The fill gives the aspect-fit margins the background `c` instead of the terminal
-/// default, and the fitted cells give the body itself `c` to composite its straight alpha over.
-///
-/// Top-left, not centred (GOD geometry ruling, seam #146): turning on a background must change
-/// only the *colour* behind the body, never its *position*. The background-free path (which is
-/// the exact render the approved composition was signed off on) lays the fitted block at the box
-/// origin, so the fill is placed around it — right/bottom margins only — leaving the body
-/// byte-position-identical. Centring would shift the body within an approved frame for no visual
-/// gain: once `c` is the surrounding surface's own colour the margins are invisible anyway. For a
-/// keyless box `fit == box`, so the fill is fully overlapped and this is just the placeholder
-/// cells over a `c` ground. The placeholder cells carry their own row/column diacritics, so the
-/// terminal maps each to its part of the image by the diacritics, never by screen position.
-fn letterbox(
-    id: u32,
-    fit_cols: u16,
-    fit_rows: u16,
-    box_cols: u16,
-    box_rows: u16,
-    c: Color,
-) -> Surface {
-    let mut surface = Surface::new(box_cols, box_rows);
-    let area = surface.area();
-    surface.fill_rect(area, Cell::space(Style::new().bg(c)));
-    let fitted = placeholder_cells(id, fit_cols, fit_rows, Some(c));
-    // Top-left: the fitted block sits at the box origin, exactly where the background-free path
-    // puts it, so the background never moves the body (only the surrounding margins gain `c`).
-    surface.blit_transparent_at(&fitted, 0, 0);
-    surface
 }

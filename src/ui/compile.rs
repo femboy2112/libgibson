@@ -717,7 +717,7 @@ fn lower_role<A>(
                         fallback,
                         key: el.image_key(),
                         fit: el.image_fit(),
-                        background: el.image_background(),
+                        show_through: el.image_show_through(),
                     });
                 }
             }

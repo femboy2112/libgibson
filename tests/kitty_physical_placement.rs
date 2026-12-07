@@ -441,30 +441,27 @@ fn keyed_fit_intent_round_trips_into_placement() {
 }
 
 // -------------------------------------------------------------------------------------------------
-// 8. Background (seam #146 black-box fix): a straight-alpha body composites over the terminal
-//    default (black on a bare terminal) unless the box carries a background. With a background the
-//    placeholder cells AND the aspect-fit letterbox margins carry it; WITHOUT one the emitted
-//    pixel surface is byte-identical to the pre-seam placeholder cells (no regression).
+// 8. Show-through (seam #146 black/flat-box fix): a keyed body with `.show_through()` is placed as
+//    keep-dest-bg placeholder cells covering ONLY the fitted block — no reserved-box fill, no
+//    letterbox — so the terminal composites its straight alpha over whatever the stage painted
+//    under each cell (the shimmer underlay) and the aspect-fit margins stay the stage's own cells.
+//    WITHOUT it the emitted pixel surface is byte-identical to the pre-seam placeholder cells.
 // -------------------------------------------------------------------------------------------------
-
-/// The stage background Minerva passes into `.background()` for the avatar (#100A1D).
-const STAGE_BG: gibson::cell::Color = gibson::cell::Color::Rgb(0x10, 0x0A, 0x1D);
 
 fn metric_960x576() -> PhysicalMetrics {
     PhysicalMetrics::from_window_size((960, 576), (80, 24))
 }
 
-/// A keyed `pixel_image` with a background, lowered into the 40x12 box on an 80x24 frame.
-fn compile_keyed_bg(
+/// A keyed `pixel_image` with `.show_through()`, lowered into the 40x12 box on an 80x24 frame.
+fn compile_keyed_show_through(
     source: &Arc<RgbaRaster>,
     key: ImageKey,
     fit: FitIntent,
-    bg: gibson::cell::Color,
 ) -> Compiled<()> {
     let tree = column::<()>()
         .width(80)
         .height(24)
-        .child(pixel_image_keyed(Arc::clone(source), (40, 12), key, fit).background(bg));
+        .child(pixel_image_keyed(Arc::clone(source), (40, 12), key, fit).show_through());
     let mut ui: UiRuntime<()> = UiRuntime::new(skins::SWISS_SIGNAL);
     ui.frame(
         &tree,
@@ -492,98 +489,81 @@ fn placed_surface(node: &Node) -> &gibson::surface::Surface {
 }
 
 #[test]
-fn keyed_body_background_paints_placeholder_cells_and_letterbox_margins() {
+fn keyed_body_show_through_places_only_the_fitted_block_as_keep_bg_cells() {
     let source = body(MASTER_W, MASTER_H);
-    let mut compiled = compile_keyed_bg(&source, ImageKey(100), FitIntent::Contain, STAGE_BG);
+    let mut compiled = compile_keyed_show_through(&source, ImageKey(100), FitIntent::Contain);
     let mut adapter = TerminalGraphicsAdapter::new();
     adapter.set_physical_metrics(Some(metric_960x576()));
 
     adapt_pixels(&mut adapter, &mut compiled.node);
     let placed = adapter.last_placement().expect("placed");
-    // Same geometry as the no-background case: a 14x12 body fitted inside the 40x12 reserved box.
+    // Same geometry as the no-show-through case: a 14x12 body fitted inside the 40x12 reserved box.
     assert_eq!(placed.cell_box, (14, 12));
     assert_eq!(placed.available_cells, (40, 12));
 
     let surface = placed_surface(&compiled.node);
-    // With a background the placed surface is the WHOLE reserved box (40x12), so the letterbox
-    // margins exist as real cells that can carry the background.
+    // The structural win: the placed surface is ONLY the fitted 14x12 block — NOT the 40x12
+    // reserved box. There is no fill and no letterbox, so the aspect-fit margins (columns 14..40)
+    // are never written here and stay the stage's own shimmer cells; the body composites over them
+    // with no rectangle edge.
     assert_eq!(
         (surface.width, surface.height),
-        (40, 12),
-        "the reserved box is filled, not just the fitted 14x12 grid",
+        (14, 12),
+        "only the fitted block is placed; the reserved-box margins are left to the stage",
     );
 
-    // (i) Every placeholder cell carries bg = c, and still carries the image id in fg (the
-    //     background never disturbs the id the terminal reads from the cell colour).
+    // Every cell is a keep-dest-bg placeholder carrying the image id in fg and NO background of its
+    // own — the destination's bg is inherited at blit time, not stored here. `keep_bg` is what makes
+    // the terminal composite the body over the stage underlay instead of a flat fill.
     let want_fg = gibson::cell::Color::Rgb(
         (placed.id >> 16) as u8,
         (placed.id >> 8) as u8,
         placed.id as u8,
     );
-    let mut placeholder_cells_seen = 0u32;
+    let mut seen = 0u32;
     for y in 0..surface.height {
         for x in 0..surface.width {
             let cell = surface.get(x, y).expect("cell in range");
-            if cell.glyph.grapheme.starts_with(PLACEHOLDER) {
-                placeholder_cells_seen += 1;
-                assert_eq!(
-                    cell.style.bg,
-                    Some(STAGE_BG),
-                    "placeholder cell at ({x},{y}) carries the background",
-                );
-                assert_eq!(
-                    cell.style.fg,
-                    Some(want_fg),
-                    "placeholder cell at ({x},{y}) keeps the image id in fg",
-                );
-            }
+            assert!(
+                cell.glyph.grapheme.starts_with(PLACEHOLDER),
+                "cell at ({x},{y}) is a placeholder covering the fitted block",
+            );
+            seen += 1;
+            assert!(
+                cell.keep_bg,
+                "placeholder cell at ({x},{y}) is keep-dest-bg (shows the stage through it)",
+            );
+            assert_eq!(
+                cell.style.bg, None,
+                "the show-through cell carries no background of its own at ({x},{y})",
+            );
+            assert_eq!(
+                cell.style.fg,
+                Some(want_fg),
+                "placeholder cell at ({x},{y}) keeps the image id in fg",
+            );
         }
     }
     assert_eq!(
-        placeholder_cells_seen,
+        seen,
         14 * 12,
-        "the whole 14x12 fitted body is placeholder cells",
+        "the whole 14x12 fitted body is placeholder cells"
     );
 
-    // (ii) The body sits at the TOP-LEFT (GOD geometry ruling: a background changes only the
-    //      colour behind the body, never its position — the top-left origin is where the
-    //      background-free / approved-composition render puts it). So the 14-wide body occupies
-    //      columns 0..14 and the right margin is columns 14..40; both the body cells and the
-    //      margin cells carry the background.
-    let corner = surface.get(0, 0).expect("corner cell");
+    // The body sits at the top-left origin, exactly where the no-show-through render puts it.
     assert!(
-        corner.glyph.grapheme.starts_with(PLACEHOLDER),
-        "the body is at the top-left origin (unmoved by the background)",
+        surface
+            .get(0, 0)
+            .expect("corner cell")
+            .glyph
+            .grapheme
+            .starts_with(PLACEHOLDER),
+        "the body is at the top-left origin",
     );
-    assert_eq!(
-        corner.style.bg,
-        Some(STAGE_BG),
-        "the top-left body cell carries the background",
-    );
-
-    let last_body_col = surface.get(13, 0).expect("last fitted column");
-    assert!(
-        last_body_col.glyph.grapheme.starts_with(PLACEHOLDER),
-        "column 13 is still the body (the fitted block is 14 wide)",
-    );
-
-    // The right margin (column 14 onward) is blank cells carrying the background, not placeholders.
-    for x in [14u16, 39] {
-        let margin = surface.get(x, 0).expect("right-margin cell");
-        assert!(
-            !margin.glyph.grapheme.starts_with(PLACEHOLDER),
-            "column {x} is a right-margin cell, not part of the body",
-        );
-        assert_eq!(
-            margin.style.bg,
-            Some(STAGE_BG),
-            "the right-margin cell at column {x} carries the background, not the terminal default",
-        );
-    }
 }
 
 #[test]
-fn keyed_body_without_background_is_byte_identical_to_the_plan_cells() {
+fn keyed_body_without_show_through_is_byte_identical_to_the_plan_cells() {
     let source = body(MASTER_W, MASTER_H);
     let mut compiled = compile_keyed(&source, ImageKey(101), FitIntent::Contain);
     let mut adapter = TerminalGraphicsAdapter::new();
@@ -593,14 +573,14 @@ fn keyed_body_without_background_is_byte_identical_to_the_plan_cells() {
     let placed = adapter.last_placement().expect("placed");
     assert_eq!(placed.cell_box, (14, 12));
 
-    // With NO background set, the placed surface is EXACTLY the plan's background-free placeholder
-    // cells — the 14x12 fitted grid at full size, no reserved-box fill, no bg on any cell. This is
-    // the whole no-regression promise: an existing consumer that never calls `.background()` emits
-    // byte-for-byte the pre-seam pixel surface.
+    // With NO `.show_through()`, the placed surface is EXACTLY the plan's placeholder cells — the
+    // 14x12 fitted grid at full size, no keep_bg, no bg on any cell. This is the whole no-regression
+    // promise: an existing consumer that never calls `.show_through()` emits byte-for-byte the
+    // pre-seam pixel surface and composites over the terminal default as before.
     let surface = placed_surface(&compiled.node);
-    let expected = placeholder_cells(placed.id, placed.cell_box.0, placed.cell_box.1, None);
+    let expected = placeholder_cells(placed.id, placed.cell_box.0, placed.cell_box.1, false);
     assert_eq!(
         *surface, expected,
-        "the no-background pixel surface is unchanged by the background seam",
+        "the no-show-through pixel surface is unchanged by the seam",
     );
 }

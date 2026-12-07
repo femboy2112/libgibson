@@ -761,6 +761,15 @@ pub struct Cell {
     /// Style-only overlay. When true (and not transparent), the cell contributes
     /// its style to the cell beneath it without replacing its glyph.
     pub style_only: bool,
+    /// Keep the destination cell's background when this cell is composited
+    /// (seam #146 show-through). An opaque cell normally replaces the destination
+    /// wholesale; with `keep_bg` the blit writes this cell's glyph and foreground
+    /// but inherits the destination's background, so a kitty placeholder body
+    /// composites its straight alpha over whatever the stage already painted there
+    /// (the shimmer underlay) instead of a flat fill. Honoured only by
+    /// [`Surface::blit_transparent_clipped`](crate::surface::Surface::blit_transparent_clipped);
+    /// it is cleared once the cell is placed.
+    pub keep_bg: bool,
 }
 
 impl Cell {
@@ -771,6 +780,7 @@ impl Cell {
             is_continuation: false,
             transparent: false,
             style_only: false,
+            keep_bg: false,
         }
     }
 
@@ -781,6 +791,7 @@ impl Cell {
             is_continuation: false,
             transparent: false,
             style_only: false,
+            keep_bg: false,
         }
     }
 
@@ -791,6 +802,7 @@ impl Cell {
             is_continuation: true,
             transparent: false,
             style_only: false,
+            keep_bg: false,
         }
     }
 
@@ -802,6 +814,7 @@ impl Cell {
             is_continuation: false,
             transparent: true,
             style_only: false,
+            keep_bg: false,
         }
     }
 
@@ -814,6 +827,7 @@ impl Cell {
             is_continuation: false,
             transparent: false,
             style_only: true,
+            keep_bg: false,
         }
     }
 
@@ -823,6 +837,7 @@ impl Cell {
         self.is_continuation = false;
         self.transparent = false;
         self.style_only = false;
+        self.keep_bg = false;
     }
 }
 

@@ -264,16 +264,18 @@ pub struct PixelSource {
     pub key: Option<ImageKey>,
     /// How the body is fitted into the measured physical rectangle. See [`FitIntent`].
     pub fit: FitIntent,
-    /// Optional background colour for the pixel box (kitty living-stage seam,
-    /// `femboy2112/libgibson#146`). `None` (the default) is **exactly** today's behaviour: the
+    /// Show-through compositing for the pixel box (kitty living-stage seam,
+    /// `femboy2112/libgibson#146`). `false` (the default) is **exactly** today's behaviour: the
     /// placeholder cells carry no background, so a straight-alpha body composites over the
-    /// terminal's own default (which is black on a bare terminal — the black-box defect this
-    /// field cures). `Some(c)` makes every placeholder cell carry `bg = c`, so the body
-    /// composites over `c`, **and** the adapter fills the whole reserved cell box with `c` so the
-    /// aspect-fit letterbox margins are `c` too (not black). It affects only the pixel route; the
-    /// cell (non-pixel) fallback is unchanged either way. Set by
-    /// [`Element::background`](crate::ui::Element::background) on a keyed pixel image.
-    pub background: Option<Color>,
+    /// terminal's own default (which is black on a bare terminal). `true` makes the adapter emit
+    /// the fitted block as keep-dest-bg placeholder cells and place only that block (no reserved-box
+    /// fill, no letterbox), so the body composites over whatever the stage already painted under
+    /// each cell — the per-cell underlay (e.g. a shimmer) shows through the body's transparent
+    /// regions and the aspect-fit margins instead of a flat colour, which is what cures the
+    /// black/flat-box defect. It affects only the pixel route; the cell (non-pixel) fallback is
+    /// unchanged either way. Set by [`Element::show_through`](crate::ui::Element::show_through) on a
+    /// keyed pixel image.
+    pub show_through: bool,
 }
 
 /// A node in the declarative UI render tree.

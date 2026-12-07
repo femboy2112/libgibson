@@ -104,7 +104,7 @@ fn map_tree<A: 'static, B: 'static>(element: Element<A>, map: Arc<dyn Fn(A) -> B
         source: element.source,
         image_key: element.image_key,
         image_fit: element.image_fit,
-        image_background: element.image_background,
+        image_show_through: element.image_show_through,
     }
 }
 

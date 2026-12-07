@@ -243,7 +243,7 @@ impl KittyFramePlan {
             // reserved cell box and the body's fitted sub-box (the letterbox), so it applies the
             // background and the margin fill there (seam #146). Keeping it out of the plan leaves
             // this residency/upload engine — and its `tests/kitty_frame_plan.rs` pins — untouched.
-            cells: placeholder_cells(id, size.0, size.1, None),
+            cells: placeholder_cells(id, size.0, size.1, false),
         }
     }
 

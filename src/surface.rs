@@ -239,18 +239,32 @@ impl Surface {
                     }
                     continue;
                 }
-                if c.glyph.display_width == 2 {
+                // A keep-dest-bg cell (seam #146 show-through) writes its glyph and
+                // foreground but inherits the destination cell's background, so a kitty
+                // placeholder body composites its straight alpha over whatever was already
+                // painted here (the shimmer underlay) rather than a flat fill. Every other
+                // cell is placed exactly as before.
+                let cell = if c.keep_bg {
+                    let dst_bg = self.get(tx, ty).and_then(|d| d.style.bg);
+                    let mut cell = c.clone();
+                    cell.style.bg = dst_bg;
+                    cell.keep_bg = false;
+                    cell
+                } else {
+                    c.clone()
+                };
+                if cell.glyph.display_width == 2 {
                     // Both halves must fit inside the clip; otherwise suppress.
                     let cont_x = tx.saturating_add(1);
                     let fits = tx.checked_add(1).is_some()
                         && clip.contains(cont_x, ty)
                         && self.contains_for_wide(cont_x, ty);
                     if fits {
-                        self.set_cell(tx, ty, c.clone());
+                        self.set_cell(tx, ty, cell);
                     }
                     continue;
                 }
-                self.set_cell(tx, ty, c.clone());
+                self.set_cell(tx, ty, cell);
             }
         }
     }

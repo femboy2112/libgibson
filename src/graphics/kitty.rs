@@ -139,20 +139,18 @@ pub fn rowcolumn_diacritic(n: u16) -> Option<char> {
 /// cell is correct on its own wherever the diff or a clip puts it. `cols` and `rows` are clamped
 /// to [`MAX_PLACEHOLDER_DIM`].
 ///
-/// `bg` is the optional cell background (kitty living-stage seam, `femboy2112/libgibson#146`):
-/// `None` adds no background, so the style is foreground-only — **byte-identical to the
-/// pre-seam placeholder cell** and to every keyless caller. `Some(c)` adds `bg = c`, so where the
-/// resident image is transparent the terminal composites it over `c` instead of the terminal's
-/// default background (black on a bare terminal). The fg carries the image id either way, so the
-/// background never disturbs the id the terminal reads from the cell colour.
-pub fn placeholder_cells(id: u32, cols: u16, rows: u16, bg: Option<Color>) -> Surface {
+/// `show_through` is the cell-background mode (kitty living-stage seam, `femboy2112/libgibson#146`):
+/// `false` emits foreground-only cells — **byte-identical to the pre-seam placeholder cell** and to
+/// every keyless caller — so where the resident image is transparent the terminal composites it
+/// over the terminal's own default background (black on a bare terminal). `true` marks every cell
+/// [`keep_bg`](crate::cell::Cell::keep_bg), so when the block is composited each cell inherits the
+/// destination's background and the terminal composites the straight-alpha body over whatever the
+/// stage already painted there (the shimmer underlay) — no flat fill, no rectangle. The fg carries
+/// the image id either way, so the mode never disturbs the id the terminal reads from the cell.
+pub fn placeholder_cells(id: u32, cols: u16, rows: u16, show_through: bool) -> Surface {
     let cols = cols.min(MAX_PLACEHOLDER_DIM);
     let rows = rows.min(MAX_PLACEHOLDER_DIM);
-    let fg = Style::new().fg(Color::Rgb((id >> 16) as u8, (id >> 8) as u8, id as u8));
-    let style = match bg {
-        Some(c) => fg.bg(c),
-        None => fg,
-    };
+    let style = Style::new().fg(Color::Rgb((id >> 16) as u8, (id >> 8) as u8, id as u8));
     let mut surface = Surface::new(cols, rows);
     for r in 0..rows {
         for c in 0..cols {
@@ -163,7 +161,9 @@ pub fn placeholder_cells(id: u32, cols: u16, rows: u16, bg: Option<Color>) -> Su
             text.push(PLACEHOLDER);
             text.push(rd);
             text.push(cd);
-            surface.set_cell(c, r, Cell::new(Glyph::new(&text), style));
+            let mut cell = Cell::new(Glyph::new(&text), style);
+            cell.keep_bg = show_through;
+            surface.set_cell(c, r, cell);
         }
     }
     surface

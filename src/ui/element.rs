@@ -163,9 +163,10 @@ pub struct Element<A> {
     pub(crate) image_key: Option<crate::node::ImageKey>,
     /// [`pixel_image_keyed`]: how the body fits the measured rect; `Contain` otherwise.
     pub(crate) image_fit: crate::node::FitIntent,
-    /// [`Element::background`]: an optional background colour for a pixel-image box; `None`
-    /// otherwise (and on every non-pixel element, where it is inert). See [`Element::background`].
-    pub(crate) image_background: Option<crate::cell::Color>,
+    /// [`Element::show_through`]: whether a pixel-image box composites over the stage underlay that
+    /// shows through it (`false` otherwise, and on every non-pixel element, where it is inert). See
+    /// [`Element::show_through`].
+    pub(crate) image_show_through: bool,
 }
 impl<A> Element<A> {
     fn new(kind: ElementKind) -> Self {
@@ -194,7 +195,7 @@ impl<A> Element<A> {
             source: None,
             image_key: None,
             image_fit: crate::node::FitIntent::Contain,
-            image_background: None,
+            image_show_through: false,
         }
     }
     pub fn child(mut self, child: Self) -> Self {
@@ -365,21 +366,24 @@ impl<A> Element<A> {
         }
         self
     }
-    /// Sets the background colour of a pixel-image box ([`pixel_image`] / [`pixel_image_keyed`]).
+    /// Makes a pixel-image box ([`pixel_image`] / [`pixel_image_keyed`]) composite over the stage
+    /// underlay that shows through it, instead of over a flat fill.
     ///
     /// This matters only on the kitty pixel route, where a body is a straight-alpha image
-    /// composited by the terminal: without a background the body composites over the terminal's
-    /// default (black on a bare terminal), so a transparent body shows a black box; with a
-    /// background `c` the placeholder cells — and the aspect-fit letterbox margins — carry `c`,
-    /// so the body composites over `c` and the reserved box is fully `c`. Pass the surrounding
-    /// surface's colour (e.g. the stage background) to make a letterboxed body sit flush.
+    /// composited by the terminal. By default the body composites over the terminal's own default
+    /// background (black on a bare terminal), so a transparent body on a painted stage shows a
+    /// black box. With `show_through` the adapter places the fitted body as keep-dest-bg
+    /// placeholder cells and leaves the aspect-fit margins untouched, so the terminal composites the
+    /// body over whatever the stage already painted under each cell — a per-cell underlay (e.g. a
+    /// shimmer gradient) shows through the body's transparent regions and the margins with no
+    /// rectangle edge. No colour argument: the background is the stage's, not the box's.
     ///
-    /// Like [`Element::placeholder`] it is a silent no-op on any other element kind (the colour is
-    /// simply never read); and like the rest of the seam it is **inert for the cell fallback** —
-    /// a terminal without kitty pixels renders byte-identically whether or not it is set. Unset
-    /// (the default) is exactly today's behaviour.
-    pub fn background(mut self, bg: crate::cell::Color) -> Self {
-        self.image_background = Some(bg);
+    /// Like [`Element::placeholder`] it is a silent no-op on any other element kind; and like the
+    /// rest of the seam it is **inert for the cell fallback** — a terminal without kitty pixels
+    /// renders byte-identically whether or not it is set. Unset (the default) is exactly today's
+    /// behaviour.
+    pub fn show_through(mut self) -> Self {
+        self.image_show_through = true;
         self
     }
     /// Append ordinary local substrate post-processing after semantic motion.
@@ -692,9 +696,9 @@ impl<A> Element<A> {
     pub fn image_fit(&self) -> crate::node::FitIntent {
         self.image_fit
     }
-    /// The background colour set by [`Element::background`]; `None` otherwise.
-    pub fn image_background(&self) -> Option<crate::cell::Color> {
-        self.image_background
+    /// Whether [`Element::show_through`] was set on this pixel-image box; `false` otherwise.
+    pub fn image_show_through(&self) -> bool {
+        self.image_show_through
     }
 }
 pub fn heading<A>(value: impl Into<String>) -> Element<A> {
