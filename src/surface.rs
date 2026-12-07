@@ -244,11 +244,22 @@ impl Surface {
                 // placeholder body composites its straight alpha over whatever was already
                 // painted here (the shimmer underlay) rather than a flat fill. Every other
                 // cell is placed exactly as before.
+                //
+                // The flag is CONSUMED only once a real background is found under the cell.
+                // A `Stack` composites each child through its own fresh transparent scratch
+                // layer (see `paint_node`), so the first destination a show-through cell meets
+                // is usually that transparent layer, whose bg is `None` — the underlay lives on
+                // a sibling layer composited separately. If we cleared the flag there we would
+                // bake `None` (terminal-default black) and overwrite the underlay on the next
+                // composite. Instead, while the destination has no background we keep bg `None`
+                // AND leave the flag set, so the inheritance rides down through every
+                // transparent scratch layer and resolves against the first layer that actually
+                // carries a background — the composited underlay.
                 let cell = if c.keep_bg {
                     let dst_bg = self.get(tx, ty).and_then(|d| d.style.bg);
                     let mut cell = c.clone();
                     cell.style.bg = dst_bg;
-                    cell.keep_bg = false;
+                    cell.keep_bg = dst_bg.is_none();
                     cell
                 } else {
                     c.clone()
@@ -588,6 +599,54 @@ mod tests {
         assert_eq!(surface.get(1, 0).unwrap().glyph.grapheme.as_str(), "h");
         assert_eq!(surface.get(5, 0).unwrap().glyph.grapheme.as_str(), "o");
         assert_eq!(surface.get(6, 0).unwrap().glyph.grapheme.as_str(), " ");
+    }
+
+    #[test]
+    fn keep_bg_resolves_over_a_background_and_propagates_through_a_transparent_layer() {
+        // Seam #146 show-through: a keep_bg placeholder cell inherits the destination's
+        // background, but ONLY once it meets a real one. Over a transparent scratch layer
+        // (what a Stack hands each child) it must keep bg `None` and leave the flag set, so
+        // the inheritance survives to the next composite instead of baking black.
+        use crate::cell::Color;
+        let shimmer = Color::Rgb(20, 11, 30);
+
+        let mut src = Surface::new_transparent(1, 1);
+        let mut ph = Cell::new(Glyph::new("X"), Style::new().fg(Color::Rgb(1, 2, 3)));
+        ph.keep_bg = true;
+        src.set_cell(0, 0, ph);
+
+        // (a) Over a destination that carries a background: inherit it, consume the flag.
+        let mut colored = Surface::new(1, 1);
+        colored.set_cell(0, 0, Cell::space(Style::new().bg(shimmer)));
+        colored.blit_transparent_clipped(&src, 0, 0, colored.area());
+        let got = colored.get(0, 0).unwrap();
+        assert_eq!(got.glyph.grapheme.as_str(), "X");
+        assert_eq!(got.style.fg, Some(Color::Rgb(1, 2, 3)));
+        assert_eq!(got.style.bg, Some(shimmer), "keep_bg inherits the real bg");
+        assert!(!got.keep_bg, "flag consumed once a real bg was found");
+
+        // (b) Over a transparent scratch layer: no bg yet, so keep `None` and KEEP the flag.
+        let mut scratch = Surface::new_transparent(1, 1);
+        scratch.blit_transparent_clipped(&src, 0, 0, scratch.area());
+        let mid = scratch.get(0, 0).unwrap();
+        assert_eq!(mid.glyph.grapheme.as_str(), "X");
+        assert_eq!(
+            mid.style.bg, None,
+            "nothing to inherit on a transparent layer"
+        );
+        assert!(mid.keep_bg, "flag must survive a transparent scratch layer");
+
+        // (c) Composite that scratch onto the real underlay: now it resolves.
+        let mut under = Surface::new(1, 1);
+        under.set_cell(0, 0, Cell::space(Style::new().bg(shimmer)));
+        under.blit_transparent_clipped(&scratch, 0, 0, under.area());
+        let out = under.get(0, 0).unwrap();
+        assert_eq!(
+            out.style.bg,
+            Some(shimmer),
+            "inheritance lands on the underlay"
+        );
+        assert!(!out.keep_bg);
     }
 
     #[test]

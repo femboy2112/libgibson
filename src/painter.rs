@@ -614,6 +614,63 @@ mod tests {
     }
 
     #[test]
+    fn show_through_cell_in_a_stack_inherits_a_sibling_background_not_black() {
+        // Regression for femboy2112/libgibson#146 (kitty living-stage seam). The stage frame
+        // is `Stack[ surface(shimmer underlay), semantic tree ]`, and a Stack composites each
+        // child through its OWN fresh transparent scratch layer. A keep_bg (show-through)
+        // placeholder cell in the upper child therefore never meets the underlay as its
+        // immediate destination — only a transparent layer. The inheritance must still resolve
+        // against the underlay on the final composite; the original bug cleared the flag against
+        // the transparent layer and painted the avatar box terminal-default black.
+        use crate::cell::Color;
+        let shimmer = Color::Rgb(20, 11, 30);
+        let (w, h) = (4u16, 2u16);
+
+        // Lower child: a full-viewport underlay, every cell carrying the background.
+        let mut underlay = Surface::new(w, h);
+        for y in 0..h {
+            for x in 0..w {
+                underlay.set_cell(x, y, Cell::space(Style::new().bg(shimmer)));
+            }
+        }
+
+        // Upper child: a raster with one show-through placeholder cell at (1,0).
+        let mut upper = Surface::new_transparent(w, h);
+        let mut ph = Cell::new(Glyph::new("X"), Style::new().fg(Color::Rgb(9, 9, 9)));
+        ph.keep_bg = true;
+        upper.set_cell(1, 0, ph);
+
+        let mut root = Node::stack()
+            .width(w as f32)
+            .height(h as f32)
+            .child(Node::surface(std::sync::Arc::new(underlay)))
+            .child(Node::raster(upper));
+        compute_layout(&mut root, w, h).unwrap();
+
+        let mut surface = Surface::new(w, h);
+        paint(&root, &mut surface);
+
+        let cell = surface.get(1, 0).unwrap();
+        assert_eq!(
+            cell.glyph.grapheme.as_str(),
+            "X",
+            "placeholder glyph placed"
+        );
+        assert_eq!(
+            cell.style.fg,
+            Some(Color::Rgb(9, 9, 9)),
+            "foreground preserved"
+        );
+        assert_eq!(
+            cell.style.bg,
+            Some(shimmer),
+            "show-through must inherit the underlay through the Stack scratch, not fall to black",
+        );
+        // An untouched neighbour is still the plain underlay.
+        assert_eq!(surface.get(0, 0).unwrap().style.bg, Some(shimmer));
+    }
+
+    #[test]
     fn test_paint_spinner() {
         let mut spinner = Node::spinner(2, Style::default(), Some("Loading..."))
             .width(20.0)

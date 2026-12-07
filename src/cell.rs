@@ -768,7 +768,12 @@ pub struct Cell {
     /// composites its straight alpha over whatever the stage already painted there
     /// (the shimmer underlay) instead of a flat fill. Honoured only by
     /// [`Surface::blit_transparent_clipped`](crate::surface::Surface::blit_transparent_clipped);
-    /// it is cleared once the cell is placed.
+    /// it is cleared only once the cell is composited over a destination that actually
+    /// carries a background. While the destination has none — e.g. a `Stack`'s fresh
+    /// transparent scratch layer, where every sibling is composited separately — the flag
+    /// stays set and the background stays `None`, so the inheritance rides down through each
+    /// transparent layer and resolves against the first one bearing the real underlay rather
+    /// than baking terminal-default black into an isolated scratch.
     pub keep_bg: bool,
 }
 
