@@ -18,8 +18,8 @@ use super::kitty::{
 };
 use super::metrics::PhysicalMetrics;
 use crate::capability::{Capability, ColorDepth};
-use crate::node::{FitIntent, ImageKey, Node};
-use crate::raster::RgbaRaster;
+use crate::node::{FitIntent, ImageKey, Node, StageBake};
+use crate::raster::{composite_over, RgbRaster, RgbaRaster};
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
@@ -281,7 +281,7 @@ fn adapt_tree(
     // Extract everything needed from the (never-removed) `pixel_source` as owned values up front;
     // the immutable borrow ends with the `map` (NLL), leaving `node.children` free to rewrite
     // below. `fallback` is moved into at most one of the mutually-exclusive arms.
-    if let Some((raster, cols, rows, fallback, key, fit, show_through)) =
+    if let Some((raster, cols, rows, fallback, key, fit, show_through, stage_bake)) =
         node.pixel_source.as_ref().map(|ps| {
             (
                 Arc::clone(&ps.raster),
@@ -291,6 +291,7 @@ fn adapt_tree(
                 ps.key,
                 ps.fit,
                 ps.show_through,
+                ps.stage_bake.clone(),
             )
         })
     {
@@ -326,18 +327,32 @@ fn adapt_tree(
                             .push(BoxRoute::PlanFallback(BoxFallback::NoMetrics));
                     }
                     Some((place_cols, place_rows, sampled)) => {
-                        match plan.place(cache, &raster, place_cols, place_rows) {
+                        // Route C (seam #146 default passthrough): when the driver resolved a
+                        // stage bake for this show-through body AND this frame has usable physical
+                        // metrics, composite the straight-alpha master over the real stage underlay
+                        // PER PIXEL and upload an OPAQUE image, so the background comes through its
+                        // transparent pixels perfectly and continuously with the half-block pane
+                        // (Leah's contract: transparent = air). Without a resolved bake (a hand-built
+                        // node, a keyless/non-stage body) or without metrics, the body keeps the
+                        // per-cell show-through fallback below.
+                        let baked = match (&stage_bake, metrics) {
+                            (Some(bake), Some(m)) if show_through && !m.is_degenerate() => Some(
+                                Arc::new(bake_passthrough(&raster, bake, m, cols, rows, fit)),
+                            ),
+                            _ => None,
+                        };
+                        let upload = baked.as_ref().unwrap_or(&raster);
+                        match plan.place(cache, upload, place_cols, place_rows) {
                             BoxPlacement::Pixels { id, cells } => {
-                                // Show-through (seam #146): emit the fitted block as keep-dest-bg
-                                // placeholder cells and place ONLY that block — no reserved-box
-                                // fill, no letterbox — so the aspect-fit margins stay the stage's
-                                // own shimmer (the `cols x rows` box's untouched cells) and the
-                                // body composites its straight alpha over whatever the stage
-                                // painted under each cell, not a flat colour. Without it, the
-                                // plan's placeholder cells are used exactly — byte-identical to the
-                                // pre-seam pixel path, so any keyless / non-stage consumer is
-                                // unaffected and composites over the terminal default as before.
-                                let surface = if show_through {
+                                // An opaque passthrough bake uploads normal (opaque) placeholder
+                                // cells — the background is already in the image. An un-baked
+                                // show-through body instead emits the fitted block as keep-dest-bg
+                                // placeholder cells and places ONLY that block (no reserved-box
+                                // fill, no letterbox), so the aspect-fit margins stay the stage's
+                                // own shimmer and the body composites its straight alpha over
+                                // whatever the stage painted under each cell. A plain pixel body
+                                // (no show-through) is byte-identical to the pre-seam path.
+                                let surface = if show_through && baked.is_none() {
                                     placeholder_cells(id, place_cols, place_rows, true)
                                 } else {
                                     cells
@@ -443,4 +458,126 @@ fn fit_box(
 /// Integer division rounded to nearest (ties up). `divisor` is nonzero at every call site.
 fn round_div(numerator: u64, divisor: u64) -> u64 {
     (numerator + divisor / 2) / divisor
+}
+
+/// Bakes a straight-alpha master into an **opaque** raster that shows the stage underlay through
+/// its transparent pixels *per pixel* (seam #146 route C — the default passthrough contract).
+///
+/// The master keeps its own full resolution. The underlay is sampled at the stage's own
+/// half-block resolution — one sample per cell across, two per cell down, exactly the adjacent
+/// pane's blockiness — over the fitted block's footprint `(origin, place_cols × 2·place_rows)` in
+/// underlay pixels, nearest-upscaled onto the master grid; then the master is composited over it.
+/// The terminal scales the result back onto the same `place_cols × place_rows` cell grid the fit
+/// chose, so every originally-transparent pixel carries the exact stage pixel the pane shows:
+/// continuous across the pane→box seam, and no coarser banding inside the box than outside. A
+/// fully opaque master pixel stays the master; a partial one is an exact straight-alpha blend.
+///
+/// `origin` is the body's resolved absolute top-left in cells (from the driver's own layout), so
+/// the sampled phase matches where the terminal finally paints the placeholder cells.
+fn bake_passthrough(
+    master: &RgbaRaster,
+    bake: &StageBake,
+    metrics: PhysicalMetrics,
+    cols: u16,
+    rows: u16,
+    fit: FitIntent,
+) -> RgbaRaster {
+    let (w, h) = (master.width(), master.height());
+    if w == 0 || h == 0 {
+        return master.clone();
+    }
+    let (place_cols, place_rows, _) = fit_box(metrics, cols, rows, master, fit);
+    let underlay = bake.underlay.as_ref();
+    // Fitted-block footprint in underlay (half-block) pixels: 1 px per cell across, 2 per cell
+    // down, anchored at the body's resolved absolute top-left. `fit_box` clamps both axes to ≥ 1,
+    // so `fw ≥ 1` and `fh ≥ 2`.
+    let (ux0, uy0) = (
+        u32::from(bake.origin_cells.0),
+        2 * u32::from(bake.origin_cells.1),
+    );
+    let fw = u32::from(place_cols);
+    let fh = 2 * u32::from(place_rows);
+    let (wu, hu) = (u32::from(w), u32::from(h));
+    // Nearest-upscale the footprint into an RGB background at the master's resolution.
+    let mut bg = RgbRaster::new(w, h);
+    for my in 0..hu {
+        let fy = (my * fh / hu).min(fh - 1);
+        for mx in 0..wu {
+            let fx = (mx * fw / wu).min(fw - 1);
+            let rgb = underlay
+                .get((ux0 + fx) as i32, (uy0 + fy) as i32)
+                .unwrap_or((0, 0, 0));
+            bg.set(mx as i32, my as i32, rgb);
+        }
+    }
+    // Straight-alpha src-over, exact in integers; the result carries alpha 255 everywhere.
+    composite_over(&mut bg, master, 0, 0);
+    RgbaRaster::from_rgb(&bg)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bake_passthrough_shows_underlay_through_transparent_pixels_and_is_opaque() {
+        // cell_px (10, 20); a 2×2 offered box and a 1:2 master fit the whole box (place 2×2),
+        // so the fitted footprint is 2 underlay px wide and 4 tall, anchored at (1, 2).
+        let metrics = PhysicalMetrics::from_window_size((40, 80), (4, 4));
+        assert_eq!(metrics.cell_px, (10, 20));
+        // Underlay 8×8, every pixel distinct so a sample is identifiable.
+        let mut underlay = RgbRaster::new(8, 8);
+        for y in 0..8i32 {
+            for x in 0..8i32 {
+                underlay.set(x, y, (x as u8, y as u8, 7));
+            }
+        }
+        // Master 10×20: left half fully transparent, right half opaque red.
+        let mut master = RgbaRaster::new(10, 20);
+        for y in 0..20 {
+            for x in 0..10 {
+                let px = if x < 5 {
+                    [1, 2, 3, 0]
+                } else {
+                    [220, 0, 0, 255]
+                };
+                master.set(x, y, px);
+            }
+        }
+        let bake = StageBake {
+            underlay: Arc::new(underlay),
+            origin_cells: (1, 1),
+        };
+        let out = bake_passthrough(&master, &bake, metrics, 2, 2, FitIntent::Contain);
+        assert_eq!(
+            (out.width(), out.height()),
+            (10, 20),
+            "master resolution kept"
+        );
+        // A transparent pixel carries the EXACT stage pixel the pane shows (ux0=1, uy0=2,
+        // fw=2, fh=4): px (0,0) → underlay (1,2); px (0,19) → fy=3 → underlay (1,5);
+        // px (4,10) → fx=0, fy=2 → underlay (1,4). Each comes out opaque.
+        assert_eq!(out.get(0, 0), Some([1, 2, 7, 255]));
+        assert_eq!(out.get(0, 19), Some([1, 5, 7, 255]));
+        assert_eq!(out.get(4, 10), Some([1, 4, 7, 255]));
+        // An opaque master pixel stays the master; the underlay is not consulted.
+        assert_eq!(out.get(9, 0), Some([220, 0, 0, 255]));
+        // Air reads as air AND the upload is fully opaque — no terminal alpha, no black box.
+        assert!(
+            out.pixels().iter().all(|p| p[3] == 255),
+            "the passthrough bake is opaque everywhere",
+        );
+    }
+
+    #[test]
+    fn bake_passthrough_is_a_noop_on_an_empty_master() {
+        let metrics = PhysicalMetrics::from_window_size((40, 80), (4, 4));
+        let bake = StageBake {
+            underlay: Arc::new(RgbRaster::new(8, 8)),
+            origin_cells: (0, 0),
+        };
+        let empty = RgbaRaster::new(0, 0);
+        let out = bake_passthrough(&empty, &bake, metrics, 2, 2, FitIntent::Contain);
+        assert_eq!((out.width(), out.height()), (0, 0));
+    }
 }

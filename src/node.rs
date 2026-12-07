@@ -244,6 +244,31 @@ pub enum FitIntent {
     PortraitCrop { focus: (f32, f32) },
 }
 
+/// The resolved stage context a keyed show-through body needs to be baked into an **opaque**
+/// image that shows the stage through its transparent pixels *per pixel* (kitty living-stage
+/// seam, `femboy2112/libgibson#146`, route C — the default passthrough contract: a transparent
+/// pixel is *air*, so the background comes through perfectly per pixel, and translucency stays a
+/// separate opt-in effect).
+///
+/// The presentation driver attaches this to a `show_through` body **after it has laid the frame
+/// out**, so it carries the two facts the pre-layout terminal adapter cannot derive itself: the
+/// stage's own opaque RGB underlay, and the body's resolved absolute top-left in cells. The
+/// adapter already measures `cell_px` each frame, so with these two it fits the body, samples the
+/// underlay under the fitted block and composites the straight-alpha master over it, then uploads
+/// an opaque image — continuous with the half-block pane, no per-cell inheritance, no added
+/// banding. `None` (a hand-built node, or a body the driver never resolved) keeps the per-cell
+/// show-through fallback.
+#[derive(Debug, Clone)]
+pub struct StageBake {
+    /// The stage's opaque RGB underlay for this frame, at half-block resolution
+    /// (`width = viewport columns`, `height = 2 * viewport rows`) — the exact pixels the adjacent
+    /// pane renders, so sampling it phase-aligns the show-through with no seam.
+    pub underlay: Arc<crate::raster::RgbRaster>,
+    /// The body box's resolved absolute top-left in cells, from the driver's own layout. The
+    /// underlay footprint of the fitted block starts at `(x, 2 * y)` in underlay pixels.
+    pub origin_cells: (u16, u16),
+}
+
 #[derive(Debug, Clone)]
 pub struct PixelSource {
     /// The caller's straight-alpha source, shared so cloning a node is cheap.
@@ -276,6 +301,13 @@ pub struct PixelSource {
     /// unchanged either way. Set by [`Element::show_through`](crate::ui::Element::show_through) on a
     /// keyed pixel image.
     pub show_through: bool,
+    /// The driver-resolved stage context for an **opaque per-pixel passthrough bake** (seam
+    /// #146 route C). `Some` only on a `show_through` body the presentation driver laid out this
+    /// frame; the terminal adapter then composites the straight-alpha master over the real stage
+    /// underlay and uploads an opaque image, so the background shows through transparent pixels
+    /// perfectly and continuously with the pane. `None` keeps the per-cell show-through fallback.
+    /// Inert for layout and paint, like the rest of [`PixelSource`]. See [`StageBake`].
+    pub stage_bake: Option<StageBake>,
 }
 
 /// A node in the declarative UI render tree.

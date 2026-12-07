@@ -718,6 +718,9 @@ fn lower_role<A>(
                         key: el.image_key(),
                         fit: el.image_fit(),
                         show_through: el.image_show_through(),
+                        // Resolved by the presentation driver after layout (seam #146 route C);
+                        // a bare lowering carries none.
+                        stage_bake: None,
                     });
                 }
             }

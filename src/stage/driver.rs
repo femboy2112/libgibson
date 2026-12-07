@@ -171,6 +171,36 @@ impl<A> StageFrame<A> {
     }
 }
 
+/// Whether any node in this subtree is a show-through pixel body (seam #146 route C).
+fn has_show_through(node: &Node) -> bool {
+    node.pixel_source.as_ref().is_some_and(|ps| ps.show_through)
+        || node.children.iter().any(has_show_through)
+}
+
+/// Attaches the resolved stage context ([`crate::node::StageBake`]) to every show-through pixel
+/// body, so the pre-layout terminal adapter can bake it into an opaque per-pixel passthrough
+/// (seam #146 route C). `ox`/`oy` accumulate the painter's origin exactly as
+/// [`raster_plane::locate`] and the painter do (via [`crate::painter::child_origin`]), so a body
+/// under a scrolled viewport or an absolutely-positioned ancestor is still sampled at the absolute
+/// cell it is finally painted at. In ordinary flow the accumulator stays zero and the absolute
+/// origin is the node's own `computed_rect`.
+fn attach_stage_bake(node: &mut Node, underlay: &Arc<RgbRaster>, ox: i32, oy: i32) {
+    let abs_x = (i32::from(node.computed_rect.x)).saturating_add(ox).max(0) as u16;
+    let abs_y = (i32::from(node.computed_rect.y)).saturating_add(oy).max(0) as u16;
+    if let Some(ps) = node.pixel_source.as_mut() {
+        if ps.show_through {
+            ps.stage_bake = Some(crate::node::StageBake {
+                underlay: Arc::clone(underlay),
+                origin_cells: (abs_x, abs_y),
+            });
+        }
+    }
+    for i in 0..node.children.len() {
+        let (cx, cy) = crate::painter::child_origin(node, &node.children[i], ox, oy);
+        attach_stage_bake(&mut node.children[i], underlay, cx, cy);
+    }
+}
+
 #[derive(Debug, Clone, Copy)]
 struct Segment {
     from: PixelRect,
@@ -330,6 +360,18 @@ impl PresentationDriver {
         }
         crate::compute_layout(&mut compiled.node, viewport.0, viewport.1)
             .map_err(|e| StageError::Raster(RasterError::Layout(e)))?;
+        // Route C (seam #146): hand every show-through body the stage context it needs to be baked
+        // into an opaque per-pixel passthrough by the (pre-layout) terminal adapter — the body's
+        // resolved absolute top-left (from the layout just computed) and this frame's opaque RGB
+        // underlay. The adapter already measures `cell_px`, so with these two it samples the real
+        // stage under the body and composites the straight alpha over it: the background comes
+        // through transparent pixels perfectly, continuous with the half-block pane. One underlay
+        // Arc is shared across bodies, and only cloned when a show-through body is present; inert
+        // for every other frame.
+        if has_show_through(&compiled.node) {
+            let underlay_arc = Arc::new(underlay.clone());
+            attach_stage_bake(&mut compiled.node, &underlay_arc, 0, 0);
+        }
         let area = Rect::new(0, 0, viewport.0, viewport.1);
         let mut next = self.clone();
         next.last_now = Some(now);
@@ -610,5 +652,98 @@ mod tests {
         let idle = crate::layout::layout_passes();
         assert_eq!(idle, 0);
         eprintln!("W7 LAYOUT RECEIPT: animated frame driver={driver} Context={context} total={}; settled due-permitted tick total={idle}",driver+context);
+    }
+
+    #[test]
+    fn resolve_frame_bakes_show_through_bodies_at_the_painted_origin() {
+        use crate::node::{FitIntent, ImageKey};
+        use crate::ui::element::pixel_image_keyed;
+
+        fn find_ps(node: &Node) -> Option<&Node> {
+            if node.pixel_source.is_some() {
+                return Some(node);
+            }
+            node.children.iter().find_map(find_ps)
+        }
+
+        let mut ui = UiRuntime::new(skins::SWISS_SIGNAL);
+        // A keyed show-through avatar, pushed two rows down so its origin is non-trivial
+        // (the shimmer is diagonal — a wrong `y` would step the pane→box seam).
+        let master = RgbaRaster::new(40, 12);
+        let body = pixel_image_keyed(Arc::new(master), (20, 6), ImageKey(1), FitIntent::Contain)
+            .show_through()
+            .key("avatar");
+        let tree = column::<()>()
+            .key("root")
+            .width(20)
+            .height(8)
+            .gap(0)
+            .padding(0)
+            .child(spacer().height(2).grow(0.))
+            .child(body);
+        let compiled = ui
+            .frame(
+                &tree,
+                UiEnvironment {
+                    width: 20,
+                    height: 8,
+                    motion: MotionPreference::None,
+                    ..Default::default()
+                },
+                Duration::ZERO,
+            )
+            .unwrap();
+        // A distinct-per-pixel underlay at half-block resolution (20 × 16).
+        let mut underlay = RgbRaster::new(20, 16);
+        for y in 0..16i32 {
+            for x in 0..20i32 {
+                underlay.set(x, y, (x as u8, y as u8, 7));
+            }
+        }
+        let mut d = PresentationDriver::new(PresentationOptions::default()).unwrap();
+        let frame = d
+            .resolve_frame(
+                Duration::ZERO,
+                FrameParts {
+                    compiled,
+                    viewport: (20, 8),
+                    underlay: &underlay,
+                    planes: &[],
+                    focus: None,
+                    demands: &[],
+                    omissions: &[],
+                    motion: MotionPreference::None,
+                },
+                RasterLimits {
+                    planes: 4,
+                    nodes: 256,
+                    pixels: 1 << 20,
+                },
+            )
+            .unwrap();
+
+        // The driver attached a StageBake carrying this frame's own underlay.
+        let mut root = frame.to_node();
+        let bake = find_ps(&root)
+            .and_then(|n| n.pixel_source.as_ref())
+            .and_then(|ps| ps.stage_bake.clone())
+            .expect("the driver attached a stage bake to the show-through body");
+        assert_eq!(
+            bake.underlay.get(3, 4),
+            Some((3, 4, 7)),
+            "the bake carries the frame's real underlay"
+        );
+
+        // Phase alignment — the load-bearing invariant: the origin the driver baked against
+        // must equal where the SESSION's own layout of the frame node places the box, or the
+        // pane→box seam steps. adapt() swaps the box's children but not its sized position.
+        crate::layout::compute_layout(&mut root, 20, 8).unwrap();
+        let laid = find_ps(&root).expect("the body survives layout");
+        assert_eq!(
+            bake.origin_cells,
+            (laid.computed_rect.x, laid.computed_rect.y),
+            "baked underlay origin must equal the box's painted origin",
+        );
+        assert_eq!(bake.origin_cells.1, 2, "the two-row offset is reflected");
     }
 }

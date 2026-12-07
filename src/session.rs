@@ -2399,6 +2399,7 @@ mod kitty_teardown_tests {
             key: None,
             fit: crate::node::FitIntent::Contain,
             show_through: false,
+            stage_bake: None,
         });
         n
     }
