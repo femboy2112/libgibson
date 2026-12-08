@@ -226,7 +226,17 @@ impl Surface {
     /// ([`Surface::print_str_over_backdrop`]).
     fn resolve_keep_bg_over_dst(&self, x: u16, y: u16, mut cell: Cell) -> Cell {
         let dst = self.get(x, y);
-        if dst.map(|d| d.transparent).unwrap_or(true) {
+        // "Not yet settled": a transparent scratch cell, OR a destination that is itself an
+        // unresolved `keep_bg` inherit (its own flag still set, no real background chosen).
+        // In both cases no background has been committed under this cell, so the inheritance
+        // must ride PAST it rather than borrow a colour that was never there. Treating a lower
+        // unresolved inherit as an opaque boundary would settle this glyph to `Color::Reset`
+        // the moment two inherited glyphs stacked in one scratch cell (DEATH-TO-NORTON L1,
+        // defect B): nested compositing would diverge from the flat path. An opaque,
+        // already-resolved cell (`keep_bg` clear) stays the resolution boundary — including
+        // the terminal-default floor, whose `None` background still resolves to `Color::Reset`.
+        let unsettled = dst.map(|d| d.transparent || d.keep_bg).unwrap_or(true);
+        if unsettled {
             cell.style.bg = None;
             cell.keep_bg = true;
         } else {
@@ -481,6 +491,17 @@ impl Surface {
         max_width: Option<u16>,
     ) -> u16 {
         self.print_str_clipped(x, y, text, style, max_width, true).0
+    }
+
+    /// Places `cell` at `(x, y)` so its background rides whatever is already beneath it (the
+    /// `keep_bg` / "over backdrop" intent, seam #146) instead of its own opaque style
+    /// background. The per-cell twin of [`print_str_over_backdrop`](Self::print_str_over_backdrop),
+    /// for painters that build their own glyph cells (the text input). The resolution rule is
+    /// identical: a transparent — or itself still-unresolved — destination keeps the flag for a
+    /// later composite; an opaque, settled one resolves now. Returns whether the cell was placed.
+    pub(crate) fn set_cell_over_backdrop(&mut self, x: u16, y: u16, cell: Cell) -> bool {
+        let resolved = self.resolve_keep_bg_over_dst(x, y, cell);
+        self.set_cell(x, y, resolved)
     }
 
     /// [`print_str`](Self::print_str), also reporting whether the text was cut short (a line

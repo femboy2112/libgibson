@@ -10,7 +10,7 @@
 //! adapter/geometry matrix (wide-unicode, cursor, selection, spans, modal, ANSI
 //! reconstruction oracle, per-tier goldens) is the separate full-capability round.
 
-use gibson::cell::{Cell, Color, Glyph, Style};
+use gibson::cell::{Cell, Color, Glyph, Line, Span, Style};
 use gibson::layout::compute_layout;
 use gibson::node::Node;
 use gibson::painter::paint;
@@ -340,4 +340,260 @@ fn semantic_label_over_backdrop_inherits_the_backdrop_not_the_skin_surface() {
         "an over_backdrop label inherits the backdrop beneath it"
     );
     assert!(!backdrop_r.keep_bg, "resolved by output");
+}
+
+// ---------------------------------------------------------------------------
+// DEFECT A — intent coverage reaches RichText spans and TextInput glyphs.
+//
+// `NodeKind::Text` already honours the intent (property 6/7). Its two siblings did
+// not: `RichText` called `print_str_clipped(.., keep_bg = false)` unconditionally,
+// and `paint_text_input` took no intent at all, painting ordinary opaque cells. A
+// consumer (Minerva's composer is a `TextInput` marked `.over_backdrop()`) therefore
+// still carried an opaque surface background on every typed glyph — the last Norton
+// block on the view. These A/B tests are the consumer oracle: the inherited background
+// must TRACK the underlay, not a fixed style fill.
+// ---------------------------------------------------------------------------
+
+/// An opaque underlay filled with a single background colour — the "stage" a marked
+/// node must ride.
+fn underlay_of(w: u16, h: u16, bg: Color) -> Surface {
+    let mut s = Surface::new(w, h);
+    for y in 0..h {
+        for x in 0..w {
+            s.set_cell(x, y, Cell::space(Style::new().bg(bg)));
+        }
+    }
+    s
+}
+
+// (8) A `TextInput` marked `over_backdrop`: its visible TYPED glyphs and the BLANK space
+//     between them ride the underlay beneath, not the opaque style background the skin
+//     injects. Rendered A/B over two different underlays, the cell background must follow
+//     the underlay — proof it rides the backdrop rather than a fixed fill.
+//     RED before the fix: `paint_text_input` takes no `BackgroundIntent` and paints
+//     `Cell::new(glyph, cell_style)` / `Cell::space(style)` — opaque cells carrying the
+//     style's own background — so A and B show the SAME opaque block, never the underlay.
+#[test]
+fn text_input_typed_glyphs_and_space_over_backdrop_ride_the_underlay() {
+    let (w, h) = (6u16, 1u16);
+    // The input style deliberately carries an opaque (Norton) background.
+    let ink_fg = Color::Rgb(230, 230, 230);
+    let style = Style::new().fg(ink_fg).bg(Color::Rgb(40, 40, 40));
+
+    // value "a b": a typed glyph, a blank space (an empty visible cell), a typed glyph.
+    // Cursor parked at end-of-input (grapheme 3) so no painted cell carries the cursor
+    // overlay — this isolates the plain typed-glyph background.
+    let render = |bg: Color| -> Surface {
+        let input = Node::text_input("a b", 3, None, style)
+            .width(w as f32)
+            .height(h as f32)
+            .over_backdrop();
+        let mut root = Node::stack()
+            .width(w as f32)
+            .height(h as f32)
+            .child(Node::surface(Arc::new(underlay_of(w, h, bg))))
+            .child(input);
+        compute_layout(&mut root, w, h).unwrap();
+        let mut surface = Surface::new(w, h);
+        paint(&root, &mut surface);
+        surface
+    };
+
+    let a_bg = Color::Rgb(18, 10, 28);
+    let b_bg = Color::Rgb(8, 40, 24);
+    let a = render(a_bg);
+    let b = render(b_bg);
+
+    for (sfc, bg, tag) in [(&a, a_bg, "A"), (&b, b_bg, "B")] {
+        // cell 0 'a' (typed glyph), cell 1 ' ' (empty space), cell 2 'b' (typed glyph).
+        for (x, g) in [(0u16, "a"), (1, " "), (2, "b")] {
+            let cell = sfc.get(x, 0).unwrap();
+            assert_eq!(cell.glyph.grapheme.as_str(), g, "{tag}: glyph at {x}");
+            assert_eq!(
+                cell.style.bg,
+                Some(bg),
+                "{tag}: typed input cell {x} ({g:?}) must ride the underlay, not the opaque style bg"
+            );
+            assert!(!cell.keep_bg, "{tag}: flag resolved at output for cell {x}");
+        }
+        // Foreground ink preserved across the flatten.
+        assert_eq!(
+            sfc.get(0, 0).unwrap().style.fg,
+            Some(ink_fg),
+            "{tag}: ink fg preserved"
+        );
+    }
+    // The two renders differ ONLY in the inherited background — proof it tracks the backdrop.
+    assert_ne!(
+        a.get(0, 0).unwrap().style.bg,
+        b.get(0, 0).unwrap().style.bg,
+        "the typed-glyph background tracks the underlay, so A and B must differ"
+    );
+}
+
+// (9) PRESERVE: a `TextInput` cursor's deliberate decoration survives `over_backdrop`. The
+//     ordinary glyph rides the underlay; the glyph UNDER the cursor keeps its reverse-video
+//     cursor overlay and is NOT silently flattened into the backdrop.
+//     RED before the fix: the ordinary glyph does not ride the underlay at all (it keeps the
+//     opaque style bg), so the first assertion fails on the pre-fix engine.
+#[test]
+fn text_input_cursor_decoration_survives_over_backdrop() {
+    let (w, h) = (4u16, 1u16);
+    let under = Color::Rgb(12, 30, 48);
+    let style = Style::new()
+        .fg(Color::Rgb(220, 220, 220))
+        .bg(Color::Rgb(40, 40, 40));
+
+    // Cursor on grapheme 0 ('a'); 'b' is an ordinary glyph. Default cursor_style = reverse.
+    let input = Node::text_input("ab", 0, None, style)
+        .width(w as f32)
+        .height(h as f32)
+        .over_backdrop();
+    let mut root = Node::stack()
+        .width(w as f32)
+        .height(h as f32)
+        .child(Node::surface(Arc::new(underlay_of(w, h, under))))
+        .child(input);
+    compute_layout(&mut root, w, h).unwrap();
+    let mut surface = Surface::new(w, h);
+    paint(&root, &mut surface);
+
+    // The ordinary (non-cursor) glyph rides the backdrop.
+    let b = surface.get(1, 0).unwrap();
+    assert_eq!(b.glyph.grapheme.as_str(), "b");
+    assert_eq!(
+        b.style.bg,
+        Some(under),
+        "an ordinary input glyph rides the underlay"
+    );
+    assert!(!b.keep_bg);
+
+    // The cursor glyph keeps its deliberate reverse-video decoration, not flattened away.
+    let a = surface.get(0, 0).unwrap();
+    assert_eq!(a.glyph.grapheme.as_str(), "a");
+    assert!(
+        a.style.reverse,
+        "the glyph under the cursor keeps its deliberate reverse decoration"
+    );
+}
+
+// (10) A `RichText` node marked `over_backdrop`: each styled span's glyphs ride the underlay,
+//      not the opaque span backgrounds. A/B over two underlays. RED before the fix: the
+//      `RichText` painter called `print_str_clipped(.., keep_bg = false)` unconditionally, so
+//      each span kept its own opaque background (a Norton block) over the shimmer.
+#[test]
+fn rich_text_spans_over_backdrop_ride_the_underlay() {
+    let (w, h) = (8u16, 1u16);
+    let fg1 = Color::Rgb(240, 120, 10);
+    let fg2 = Color::Rgb(10, 200, 240);
+    // Spans deliberately carry opaque backgrounds.
+    let line = Line::new()
+        .span(Span::styled(
+            "AB",
+            Style::new().fg(fg1).bg(Color::Rgb(50, 0, 0)),
+        ))
+        .span(Span::styled(
+            "CD",
+            Style::new().fg(fg2).bg(Color::Rgb(0, 0, 50)),
+        ));
+
+    let render = |bg: Color| -> Surface {
+        let rt = Node::line(line.clone())
+            .width(w as f32)
+            .height(h as f32)
+            .over_backdrop();
+        let mut root = Node::stack()
+            .width(w as f32)
+            .height(h as f32)
+            .child(Node::surface(Arc::new(underlay_of(w, h, bg))))
+            .child(rt);
+        compute_layout(&mut root, w, h).unwrap();
+        let mut surface = Surface::new(w, h);
+        paint(&root, &mut surface);
+        surface
+    };
+
+    let a_bg = Color::Rgb(22, 14, 30);
+    let b_bg = Color::Rgb(6, 36, 20);
+    let a = render(a_bg);
+    let b = render(b_bg);
+
+    for (sfc, bg, tag) in [(&a, a_bg, "A"), (&b, b_bg, "B")] {
+        // 'A' is the first glyph of span 1; 'C' the first glyph of span 2.
+        for (x, g, fg) in [(0u16, "A", fg1), (2, "C", fg2)] {
+            let cell = sfc.get(x, 0).unwrap();
+            assert_eq!(cell.glyph.grapheme.as_str(), g, "{tag}: span glyph at {x}");
+            assert_eq!(
+                cell.style.fg,
+                Some(fg),
+                "{tag}: span foreground preserved at {x}"
+            );
+            assert_eq!(
+                cell.style.bg,
+                Some(bg),
+                "{tag}: span cell {x} must ride the underlay, not its opaque span bg"
+            );
+            assert!(!cell.keep_bg, "{tag}: flag resolved at output for cell {x}");
+        }
+    }
+    assert_ne!(
+        a.get(0, 0).unwrap().style.bg,
+        b.get(0, 0).unwrap().style.bg,
+        "the span background tracks the underlay, so A and B must differ"
+    );
+}
+
+// (11) DEFECT B — nested inherited ink must resolve to the SAME backdrop as the flat
+//      composition. Two `over_backdrop` glyphs stacked in one scratch cell, then composited
+//      onto the stage, must land on the stage colour — exactly as if both had been composited
+//      directly onto the stage. RED before the fix: the resolver treated the lower (still
+//      unresolved) inherited glyph as an opaque boundary, so the upper glyph settled to
+//      `Color::Reset` in the NESTED path while the FLAT path reached the stage.
+#[test]
+fn nested_inherited_ink_resolves_to_the_same_backdrop_as_flat() {
+    let stage_bg = Color::Rgb(26, 10, 44); // the shimmer stage violet
+
+    let mut ink_a = Surface::new_transparent(1, 1);
+    ink_a.set_cell(0, 0, keep_bg_ink("A", Color::Rgb(9, 9, 9)));
+    let mut ink_b = Surface::new_transparent(1, 1);
+    ink_b.set_cell(0, 0, keep_bg_ink("B", Color::Rgb(7, 7, 7)));
+
+    // NESTED: A then B composite within a transparent scratch layer, THEN onto the stage.
+    let mut scratch = Surface::new_transparent(1, 1);
+    scratch.blit_transparent_clipped(&ink_a, 0, 0, scratch.area());
+    scratch.blit_transparent_clipped(&ink_b, 0, 0, scratch.area());
+    // The upper glyph wins the cell but must STILL be riding the backdrop (flag intact),
+    // because the lower inherited glyph it covered had not settled a background.
+    assert_eq!(scratch.get(0, 0).unwrap().glyph.grapheme.as_str(), "B");
+    assert!(
+        scratch.get(0, 0).unwrap().keep_bg,
+        "an inherited glyph over another unresolved inherited glyph must stay unresolved"
+    );
+    let mut nested = Surface::new(1, 1);
+    nested.set_cell(0, 0, Cell::space(Style::new().bg(stage_bg)));
+    nested.blit_transparent_clipped(&scratch, 0, 0, nested.area());
+
+    // FLAT: A then B composite directly onto the stage.
+    let mut flat = Surface::new(1, 1);
+    flat.set_cell(0, 0, Cell::space(Style::new().bg(stage_bg)));
+    flat.blit_transparent_clipped(&ink_a, 0, 0, flat.area());
+    flat.blit_transparent_clipped(&ink_b, 0, 0, flat.area());
+
+    let nested_cell = nested.get(0, 0).unwrap();
+    let flat_cell = flat.get(0, 0).unwrap();
+    assert_eq!(nested_cell.glyph.grapheme.as_str(), "B");
+    assert_eq!(flat_cell.glyph.grapheme.as_str(), "B");
+    assert_eq!(
+        nested_cell.style.bg,
+        Some(stage_bg),
+        "nested inherited ink lands on the stage, not Color::Reset"
+    );
+    assert_eq!(
+        nested_cell.style.bg, flat_cell.style.bg,
+        "nested and flat inherited composition must resolve to the same backdrop"
+    );
+    assert!(
+        !nested_cell.keep_bg && !flat_cell.keep_bg,
+        "both resolve and consume the flag at the stage"
+    );
 }

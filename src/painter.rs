@@ -259,6 +259,9 @@ fn paint_node_contents(
             }
         }
         NodeKind::RichText { text, wrap } => {
+            // Ink over the backdrop (seam #146): when the node asks to inherit, each span's
+            // glyphs ride the layer beneath instead of carrying their own opaque span bg.
+            let inherit = node.background_intent == BackgroundIntent::Inherit;
             let lines = wrap_rich_text(text, *wrap, rect.width);
             for (i, line) in lines.iter().enumerate() {
                 let line_y = rect.y + (i as u16);
@@ -283,7 +286,7 @@ fn paint_node_contents(
                         span.text.as_str(),
                         span.style,
                         Some(max_x.saturating_sub(cur_x)),
-                        false,
+                        inherit,
                     );
                     cur_x += written;
                     if cut {
@@ -397,6 +400,7 @@ fn paint_node_contents(
                 *placeholder_style,
                 *cursor_style,
                 *scroll_offset,
+                node.background_intent,
                 surface,
                 ctx,
             );
@@ -453,6 +457,7 @@ fn paint_text_input(
     placeholder_style: Style,
     cursor_style: Style,
     scroll_offset: usize,
+    background_intent: BackgroundIntent,
     surface: &mut Surface,
     ctx: &mut PaintContext,
 ) {
@@ -460,6 +465,10 @@ fn paint_text_input(
         return;
     }
 
+    // Over the backdrop (seam #146): when the node asks to inherit, the input's glyphs and
+    // blanks ride the layer beneath instead of the opaque style background the skin injects.
+    // The glyph under the cursor is excepted below so its deliberate cursor decoration stays.
+    let inherit = background_intent == BackgroundIntent::Inherit;
     let y = rect.y;
     let graphemes: Vec<&str> = value.graphemes(true).collect();
     let total_graphemes = graphemes.len();
@@ -476,7 +485,11 @@ fn paint_text_input(
     //   the point. There is no second reverse-video "cursor block" to conflict.
     if total_graphemes == 0 {
         if let Some(ph) = placeholder {
-            surface.print_str(rect.x, y, ph, placeholder_style, Some(rect.width));
+            if inherit {
+                surface.print_str_over_backdrop(rect.x, y, ph, placeholder_style, Some(rect.width));
+            } else {
+                surface.print_str(rect.x, y, ph, placeholder_style, Some(rect.width));
+            }
             // Highlight the first placeholder grapheme in place; never blank it.
             highlight_cursor(&mut *surface, rect.x, y, cursor_style);
             ctx.cursor_position = Some((rect.x, y));
@@ -549,7 +562,12 @@ fn paint_text_input(
         // Straddling the left edge: blank its visible columns.
         if g_col < scroll_col {
             for dx in 0..(g_end - scroll_col) {
-                surface.set_cell(rect.x + dx as u16, y, Cell::space(style));
+                let blank = Cell::space(style);
+                if inherit {
+                    surface.set_cell_over_backdrop(rect.x + dx as u16, y, blank);
+                } else {
+                    surface.set_cell(rect.x + dx as u16, y, blank);
+                }
             }
             continue;
         }
@@ -562,9 +580,17 @@ fn paint_text_input(
             style
         };
         let mut cell_x = rect.x + (g_col - scroll_col) as u16;
+        // The glyph under the cursor keeps its deliberate reverse/selection decoration and its
+        // opaque cell; every other glyph rides the backdrop when the node asks to inherit.
+        let over_backdrop = inherit && idx != cursor_idx;
         for glyph in &cells[first_cell[idx]..first_cell[idx + 1]] {
             let w = glyph.display_width as u16;
-            surface.set_cell(cell_x, y, Cell::new(glyph.clone(), cell_style));
+            let cell = Cell::new(glyph.clone(), cell_style);
+            if over_backdrop {
+                surface.set_cell_over_backdrop(cell_x, y, cell);
+            } else {
+                surface.set_cell(cell_x, y, cell);
+            }
             cell_x += w;
         }
     }
