@@ -253,19 +253,20 @@ pub enum FitIntent {
 /// The presentation driver attaches this to a `show_through` body **after it has laid the frame
 /// out**, so it carries the two facts the pre-layout terminal adapter cannot derive itself: the
 /// stage's own opaque RGB underlay, and the body's resolved absolute top-left in cells. The
-/// adapter already measures `cell_px` each frame, so with these two it fits the body, samples the
-/// underlay under the fitted block and composites the straight-alpha master over it, then uploads
-/// an opaque image — continuous with the half-block pane, no per-cell inheritance, no added
-/// banding. `None` (a hand-built node, or a body the driver never resolved) keeps the per-cell
-/// show-through fallback.
+/// adapter already measures `cell_px` each frame, so with these two it samples the underlay across
+/// the body's whole reserved box, contain-fits the master over that shimmer and uploads a full-box
+/// opaque image — continuous with the half-block pane, no per-cell inheritance, no added banding,
+/// and no black margin or letterbox. `None` (a hand-built node, or a body the driver never
+/// resolved) keeps the per-cell show-through fallback.
 #[derive(Debug, Clone)]
 pub struct StageBake {
     /// The stage's opaque RGB underlay for this frame, at half-block resolution
     /// (`width = viewport columns`, `height = 2 * viewport rows`) — the exact pixels the adjacent
     /// pane renders, so sampling it phase-aligns the show-through with no seam.
     pub underlay: Arc<crate::raster::RgbRaster>,
-    /// The body box's resolved absolute top-left in cells, from the driver's own layout. The
-    /// underlay footprint of the fitted block starts at `(x, 2 * y)` in underlay pixels.
+    /// The body box's resolved absolute top-left in cells, from the driver's own layout. The box's
+    /// underlay footprint starts at `(x, 2 * y)` in underlay pixels and spans the whole reserved
+    /// box (`cols` across, `2 * rows` down).
     pub origin_cells: (u16, u16),
 }
 
@@ -303,9 +304,10 @@ pub struct PixelSource {
     pub show_through: bool,
     /// The driver-resolved stage context for an **opaque per-pixel passthrough bake** (seam
     /// #146 route C). `Some` only on a `show_through` body the presentation driver laid out this
-    /// frame; the terminal adapter then composites the straight-alpha master over the real stage
-    /// underlay and uploads an opaque image, so the background shows through transparent pixels
-    /// perfectly and continuously with the pane. `None` keeps the per-cell show-through fallback.
+    /// frame; the terminal adapter then contain-fits the straight-alpha master over the real stage
+    /// underlay across the body's whole reserved box and uploads a full-box opaque image, so the
+    /// background shows through transparent pixels and the aspect-fit margins perfectly and
+    /// continuously with the pane. `None` keeps the per-cell show-through fallback.
     /// Inert for layout and paint, like the rest of [`PixelSource`]. See [`StageBake`].
     pub stage_bake: Option<StageBake>,
 }
