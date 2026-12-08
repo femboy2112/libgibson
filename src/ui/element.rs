@@ -167,6 +167,7 @@ pub struct Element<A> {
     /// shows through it (`false` otherwise, and on every non-pixel element, where it is inert). See
     /// [`Element::show_through`].
     pub(crate) image_show_through: bool,
+    pub(crate) background_inherit: bool,
 }
 impl<A> Element<A> {
     fn new(kind: ElementKind) -> Self {
@@ -196,6 +197,7 @@ impl<A> Element<A> {
             image_key: None,
             image_fit: crate::node::FitIntent::Contain,
             image_show_through: false,
+            background_inherit: false,
         }
     }
     pub fn child(mut self, child: Self) -> Self {
@@ -384,6 +386,22 @@ impl<A> Element<A> {
     /// behaviour.
     pub fn show_through(mut self) -> Self {
         self.image_show_through = true;
+        self
+    }
+    /// Composite this element's text over whatever is beneath it instead of carrying an
+    /// opaque cell background (the generic [`BackgroundIntent::Inherit`] intent, seam
+    /// #146). The glyphs become `keep_bg` ink that rides the layer below (a stage
+    /// underlay, a sibling surface) with no opaque backing, honest from truecolor down to
+    /// mono. Distinct from a terminal-default background: it composites over the real
+    /// layer beneath, it does not reset to SGR 49.
+    ///
+    /// Takes effect at paint time, so it survives the skin's style overlay (which would
+    /// otherwise inject the surface colour as an opaque background). Currently applies to
+    /// text elements ([`text`] / label); a silent no-op elsewhere.
+    ///
+    /// [`BackgroundIntent::Inherit`]: crate::node::BackgroundIntent::Inherit
+    pub fn over_backdrop(mut self) -> Self {
+        self.background_inherit = true;
         self
     }
     /// Append ordinary local substrate post-processing after semantic motion.
@@ -699,6 +717,10 @@ impl<A> Element<A> {
     /// Whether [`Element::show_through`] was set on this pixel-image box; `false` otherwise.
     pub fn image_show_through(&self) -> bool {
         self.image_show_through
+    }
+    /// Whether [`Element::over_backdrop`] was set on this element; `false` otherwise.
+    pub fn background_inherit(&self) -> bool {
+        self.background_inherit
     }
 }
 pub fn heading<A>(value: impl Into<String>) -> Element<A> {

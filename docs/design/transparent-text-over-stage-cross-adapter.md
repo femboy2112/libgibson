@@ -198,3 +198,74 @@ primitive that is honest from truecolor down to mono — **already shipped with 
 work is almost entirely **authoring ergonomics**: let a text run or a panel *say*
 "no opaque background," and let a skin *express* "no surface." One intent, one
 flag, five adapters, no new layer engine.
+
+## 5. Implementation (rc.16, DEATH-TO-NORTON L1) — landed
+
+What was actually built, with two corrections that moved where the fix lives.
+
+### Two corrections to §1–§3
+
+1. **Not only "background is box-only": `Skin::resolve` injects the surface colour
+   into every semantic text style.** `src/ui/skin.rs:242-256` unconditionally sets
+   `.bg(surface)` on `text`/`muted`/`accent`/…/`link`, so even a bg-free run paints an
+   opaque block. A painter-only change cannot undo an inherited style fill — the authored
+   "no-paint / inherit" intent must survive the style overlay **and both** the raw and
+   semantic compile paths. It does, because the intent rides on the node and is resolved at
+   paint time, after styles are applied.
+2. **`bg: None` is overloaded.** A transparent scratch cell and an opaque
+   terminal-default cell both carry `bg: None`, so the old resolver (`dst_bg.is_none()`)
+   could not tell "ride down" from "stop at an occluder"; a resolved inherit could ride past
+   a terminal-default floor into a deeper layer, or escape to the renderer still flagged.
+   The `transparent` flag is the real discriminator.
+
+### What landed
+
+- **Compositor (`src/surface.rs`).** One rule, `resolve_keep_bg_over_dst`, used by both the
+  blit path (`blit_transparent_clipped`) and direct text painting: ride a `transparent`
+  destination with the flag intact; at an **opaque** destination inherit its background, or
+  resolve to `Color::Reset` (terminal default) when that opaque cell has `bg: None`. The
+  opaque root surface (`Surface::new`) is thus the resolution floor — no unresolved
+  `keep_bg` flag can escape to output.
+- **Authoring intent (`src/node.rs`).** `BackgroundIntent { Paint, Inherit }` (default
+  `Paint` ⇒ byte-identical output) on every `Node`; `Node::over_backdrop()` /
+  `Node::background_intent(..)`. `Inherit` text ⇒ `keep_bg` ink; `Inherit` box ⇒ NO PAINT
+  (no fill cell at all — not a rectangle of inherited blanks, which would erase the glyphs
+  below; see §2 property 3 vs 4).
+- **Semantic path (`src/ui/element.rs`, `src/ui/compile.rs`).** `Element::over_backdrop()`;
+  compile stamps the intent onto the produced node after the lowering match, so it overrides
+  the opaque skin-surface background the resolved styles injected (correction 1).
+- **Generic, not stage-specific.** `background_intent` / `over_backdrop` name no stage, so a
+  future GUI realizes the same intent (true per-pixel alpha in gibson-world-2.0) with no
+  authoring change.
+
+### Public API (for the consumer)
+
+- `gibson::BackgroundIntent` (`Paint` | `Inherit`, `Default = Paint`).
+- `Node::over_backdrop()`, `Node::background_intent(BackgroundIntent)`, field
+  `Node::background_intent`.
+- `Element::over_backdrop()`, `Element::background_inherit()` (getter).
+- **C ABI v1 unchanged** (67/67 baseline symbols present); no wire/serde change, no
+  `#[repr(C)]` struct touched, no public `Skin`/`Style` literal changed. `Skin.surface` /
+  `well` stay colour tokens.
+
+### Scoped remainder (NOT in this slice)
+
+- An optional **surface role/policy on `Skin`** (flat/inherit) so a panel/well resolves to
+  no fill without the consumer marking each node — compare `Chrome::Editorial`; keep the
+  colour tokens, add a policy, do not make them `Option`.
+- Threading `over_backdrop` through rich-text spans and the many chrome
+  `.background(skin.surface)` / `style.bg(skin.well)` fills in `compile.rs`.
+- The exhaustive cross-adapter matrix (wide-unicode/combining/emoji, cursor, selection,
+  placeholders incl. blank input, modal/reverse) × (direct | Stack | viewport/clipped) ×
+  per-tier goldens + an ANSI-reconstruction oracle; and the gibson-world-2.0 true-alpha
+  realization.
+
+### Witness
+
+`tests/compositor_backdrop_intent.rs` (7 tests, green): inherit rides a transparent layer to
+the deep background; **stops** at an opaque terminal-default boundary (does not ride into a
+deeper layer); an inherited blank overwrites the glyph beneath (why a no-fill box must be
+no-paint); a no-paint box preserves what is beneath; no residual `keep_bg` flag escapes;
+authored text rides the underlay; a semantic label inherits the backdrop, not the skin
+surface. Reverting the resolver to pre-seam logic turns the boundary and no-residual tests
+red — a true red→green.

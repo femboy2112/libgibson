@@ -1,4 +1,4 @@
-use crate::cell::{Cell, Glyph, Style};
+use crate::cell::{Cell, Color, Glyph, Style};
 use unicode_segmentation::UnicodeSegmentation;
 
 /// A 2D integer rectangle in cell coordinates.
@@ -208,6 +208,34 @@ impl Surface {
     /// suppressed entirely, so a wide glyph can never leak a continuation cell
     /// beyond a viewport/layer boundary. Continuation cells are never blitted
     /// directly; the lead's [`Surface::set_cell`] creates them.
+    /// Resolve a `keep_bg` ("over backdrop" / seam #146) cell against the destination
+    /// already at `(x, y)`. The `transparent` flag — not merely a `None` background — is
+    /// the discriminator (DEATH-TO-NORTON L1):
+    ///
+    /// * A TRANSPARENT destination (a `Stack`'s fresh scratch layer, where siblings
+    ///   composite separately) carries no background YET. Keep bg `None` and leave the
+    ///   flag set, so the inheritance rides down to the first real layer beneath.
+    /// * An OPAQUE destination is the resolution BOUNDARY. A real background is inherited.
+    ///   A `None` background on an opaque cell is an explicit terminal-default occluder
+    ///   (the root surface floor, or a region cleared to the terminal default): resolve to
+    ///   [`Color::Reset`] rather than riding past it into a deeper layer whose colour it
+    ///   must not borrow. Either way the flag is consumed, so no unresolved inherit can
+    ///   escape to the renderer.
+    ///
+    /// The same rule governs the blit path (`Stack` compositing) and direct text painting
+    /// ([`Surface::print_str_over_backdrop`]).
+    fn resolve_keep_bg_over_dst(&self, x: u16, y: u16, mut cell: Cell) -> Cell {
+        let dst = self.get(x, y);
+        if dst.map(|d| d.transparent).unwrap_or(true) {
+            cell.style.bg = None;
+            cell.keep_bg = true;
+        } else {
+            cell.style.bg = Some(dst.and_then(|d| d.style.bg).unwrap_or(Color::Reset));
+            cell.keep_bg = false;
+        }
+        cell
+    }
+
     pub fn blit_transparent_clipped(&mut self, src: &Surface, dx: i32, dy: i32, clip: Rect) {
         let clip = self.area().intersection(&clip);
         if clip.is_empty() {
@@ -256,11 +284,7 @@ impl Surface {
                 // transparent scratch layer and resolves against the first layer that actually
                 // carries a background — the composited underlay.
                 let cell = if c.keep_bg {
-                    let dst_bg = self.get(tx, ty).and_then(|d| d.style.bg);
-                    let mut cell = c.clone();
-                    cell.style.bg = dst_bg;
-                    cell.keep_bg = dst_bg.is_none();
-                    cell
+                    self.resolve_keep_bg_over_dst(tx, ty, c.clone())
                 } else {
                     c.clone()
                 };
@@ -439,7 +463,24 @@ impl Surface {
         style: Style,
         max_width: Option<u16>,
     ) -> u16 {
-        self.print_str_clipped(x, y, text, style, max_width).0
+        self.print_str_clipped(x, y, text, style, max_width, false)
+            .0
+    }
+
+    /// Like [`print_str`](Self::print_str), but each printed glyph composites its
+    /// foreground over whatever background is already beneath it instead of carrying
+    /// an opaque cell background (the `keep_bg` / "over backdrop" intent, seam #146).
+    /// Used for ink that rides a stage/underlay — the text's own `style.bg` is dropped
+    /// and the compositor resolves the background at blit time. Returns columns advanced.
+    pub(crate) fn print_str_over_backdrop(
+        &mut self,
+        x: u16,
+        y: u16,
+        text: &str,
+        style: Style,
+        max_width: Option<u16>,
+    ) -> u16 {
+        self.print_str_clipped(x, y, text, style, max_width, true).0
     }
 
     /// [`print_str`](Self::print_str), also reporting whether the text was cut short (a line
@@ -453,6 +494,7 @@ impl Surface {
         text: &str,
         style: Style,
         max_width: Option<u16>,
+        keep_bg: bool,
     ) -> (u16, bool) {
         if y >= self.height || x >= self.width {
             return (0, !text.is_empty());
@@ -497,7 +539,16 @@ impl Surface {
                 break;
             }
 
-            let cell = Cell::new(glyph, style);
+            let base = Cell::new(glyph, style);
+            let cell = if keep_bg {
+                // Ink over a backdrop: resolve the inherited background against whatever
+                // this surface already holds here. An opaque parent fill resolves now; a
+                // transparent layer keeps the flag to resolve on a later composite — the
+                // same rule as the blit path.
+                self.resolve_keep_bg_over_dst(curr_x, y, base)
+            } else {
+                base
+            };
             self.set_cell(curr_x, y, cell);
             curr_x += w;
         }

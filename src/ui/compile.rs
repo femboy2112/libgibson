@@ -1006,6 +1006,12 @@ fn lower_role<A>(
         }
         ElementKind::Presented(build) => without_hit_tags(build(cx)),
     };
+    // Generic background intent (seam #146): if the author asked this element to ride the
+    // backdrop, carry that onto its painted node. Resolved at paint time, so it overrides
+    // the opaque skin-surface background the resolved styles inject above.
+    if el.background_inherit {
+        node = node.over_backdrop();
+    }
     if matches!(el.kind, ElementKind::Row | ElementKind::Tabs)
         && el
             .layout

@@ -1,7 +1,7 @@
 use crate::cell::{Cell, Glyph, Style, TextAlign};
 use crate::input::{editor_cell_width, editor_cells, scroll_to_cursor};
 use crate::layout::{wrap_rich_text, wrap_text};
-use crate::node::{Node, NodeKind};
+use crate::node::{BackgroundIntent, Node, NodeKind};
 use crate::surface::{Rect, Surface};
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
@@ -227,22 +227,35 @@ fn paint_node_contents(
             border_style,
             background,
         } => {
-            if let Some(bg) = background {
-                let cell = Cell::space(Style::new().bg(*bg));
-                surface.fill_rect(rect, cell);
+            // `Inherit` is NO PAINT: skip the fill entirely so the layer beneath shows
+            // through, rather than laying a rectangle of inherited-background spaces that
+            // would overwrite the glyphs below (seam #146, DEATH-TO-NORTON L1).
+            if node.background_intent == BackgroundIntent::Paint {
+                if let Some(bg) = background {
+                    let cell = Cell::space(Style::new().bg(*bg));
+                    surface.fill_rect(rect, cell);
+                }
             }
             if let Some(bt) = border {
                 surface.draw_border(rect, *bt, *border_style);
             }
         }
         NodeKind::Text { text, style, wrap } => {
+            let inherit = node.background_intent == BackgroundIntent::Inherit;
             let lines = wrap_text(text, *wrap, rect.width);
             for (i, line) in lines.iter().enumerate() {
                 let line_y = rect.y + (i as u16);
                 if line_y >= rect.y + rect.height {
                     break;
                 }
-                surface.print_str(rect.x, line_y, line, *style, Some(rect.width));
+                if inherit {
+                    // Ink over the backdrop: glyphs become keep_bg cells with no opaque
+                    // background, so they ride the layer beneath (seam #146). This survives
+                    // the skin style overlay because it is applied here, after styling.
+                    surface.print_str_over_backdrop(rect.x, line_y, line, *style, Some(rect.width));
+                } else {
+                    surface.print_str(rect.x, line_y, line, *style, Some(rect.width));
+                }
             }
         }
         NodeKind::RichText { text, wrap } => {
@@ -270,6 +283,7 @@ fn paint_node_contents(
                         span.text.as_str(),
                         span.style,
                         Some(max_x.saturating_sub(cur_x)),
+                        false,
                     );
                     cur_x += written;
                     if cut {

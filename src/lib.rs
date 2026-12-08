@@ -168,8 +168,8 @@ pub use input::{
 };
 pub use layout::{compute_layout, measure_wrapped, wrap_rich_text, wrap_text};
 pub use node::{
-    AlignItems, Dimension, FitIntent, FlexDirection, ImageKey, JustifyContent, LayoutStyle, Node,
-    NodeKind, WrapMode,
+    AlignItems, BackgroundIntent, Dimension, FitIntent, FlexDirection, ImageKey, JustifyContent,
+    LayoutStyle, Node, NodeKind, WrapMode,
 };
 pub use numeric::{NumericEdit, NumericError, NumericField, NumericInput, NumericSchemaError};
 pub use painter::{paint, PaintContext};

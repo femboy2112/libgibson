@@ -312,6 +312,32 @@ pub struct PixelSource {
     pub stage_bake: Option<StageBake>,
 }
 
+/// How an element's cell background is produced when it is painted.
+///
+/// This is the generic, render-target-independent "background/ink compositing"
+/// intent (seam #146 follow-on). It is distinct from a concrete background
+/// *colour*: it decides whether an element paints its own opaque background at
+/// all, or composites its ink over whatever layer is beneath it.
+///
+/// `Inherit` is a **semantic** intent, not a terminal escape: it is NOT
+/// [`Color::Reset`] / SGR 49 (terminal default). On every cell-based adapter it
+/// is realized by the compositor's `keep_bg` resolution (honest from truecolor
+/// down to mono); a future per-pixel renderer may realize the same intent as true
+/// alpha without any authoring change.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum BackgroundIntent {
+    /// Paint the element's own background: a box fills with its `background`
+    /// colour, a text run carries its style `bg`. Today's behaviour, and the
+    /// default, so existing output is byte-identical.
+    #[default]
+    Paint,
+    /// Paint no opaque cell background; composite the element's glyph + foreground
+    /// over whatever is already beneath it. A text run becomes `keep_bg` ink; a box
+    /// becomes NO PAINT (it lays no cell at all, rather than a rectangle of
+    /// inherited-background spaces that would overwrite the glyphs below).
+    Inherit,
+}
+
 /// A node in the declarative UI render tree.
 #[derive(Debug, Clone)]
 pub struct Node {
@@ -337,6 +363,11 @@ pub struct Node {
     /// paint, and rides through `Clone`/transform/wrap like [`Self::tag`]. See
     /// [`PixelSource`].
     pub pixel_source: Option<PixelSource>,
+    /// Whether this node paints its own opaque background or composites its ink
+    /// over the layer beneath it. Pure data: rides through `Clone`/transform/wrap
+    /// like [`Self::tag`]; affects paint only, never layout. Defaults to
+    /// [`BackgroundIntent::Paint`] so unmarked nodes render exactly as before.
+    pub background_intent: BackgroundIntent,
 }
 
 impl Node {
@@ -349,6 +380,7 @@ impl Node {
             surface_fx: Vec::new(),
             tag: None,
             pixel_source: None,
+            background_intent: BackgroundIntent::Paint,
         }
     }
 
@@ -738,6 +770,28 @@ impl Node {
             } => *background = Some(bg),
             _ => {}
         }
+        self
+    }
+
+    /// Composite this node's ink over whatever is beneath it instead of painting an
+    /// opaque cell background ([`BackgroundIntent::Inherit`]).
+    ///
+    /// On a text run the glyphs become `keep_bg` ink that rides the layer below (a
+    /// stage/underlay shimmer, a sibling surface) with no opaque backing. On a box it
+    /// means NO PAINT — the box lays no background cells at all, so the content beneath
+    /// shows through unmodified (unlike `.background(..)`, and unlike filling with
+    /// inherited-background spaces, which would erase the glyphs below). A silent no-op
+    /// on kinds with no background to suppress. Works on both the raw [`Node`] path and
+    /// the semantic compile path, and survives skin style overlays, because the intent
+    /// is resolved at paint time, after styles are applied.
+    pub fn over_backdrop(mut self) -> Self {
+        self.background_intent = BackgroundIntent::Inherit;
+        self
+    }
+
+    /// Set this node's [`BackgroundIntent`] explicitly. See [`Node::over_backdrop`].
+    pub fn background_intent(mut self, intent: BackgroundIntent) -> Self {
+        self.background_intent = intent;
         self
     }
 
