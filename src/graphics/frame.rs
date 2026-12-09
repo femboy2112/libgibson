@@ -7,7 +7,8 @@
 //! renderer, `Context` or the session.
 
 use super::kitty::{
-    kitty_delete, kitty_place_virtual, placeholder_cells, ImageCache, MAX_PLACEHOLDER_DIM,
+    kitty_delete, kitty_place_virtual, placeholder_cells, ImageCache, ResidentImage,
+    MAX_PLACEHOLDER_DIM,
 };
 use crate::raster::RgbaRaster;
 use crate::surface::Surface;
@@ -169,8 +170,6 @@ impl KittyFramePlan {
         if cols == 0 || rows == 0 {
             return self.fall_back(BoxFallback::EmptyBox);
         }
-        let size = (cols.min(MAX_PLACEHOLDER_DIM), rows.min(MAX_PLACEHOLDER_DIM));
-
         // Per-frame upload budget (CacheLimits::max_frame_bytes). Peek the fresh-upload payload
         // before `ensure` (same discipline as rule 10): a box that would push this frame past the
         // budget is deferred, leaving the cache untouched so the next frame re-attempts it. The
@@ -223,6 +222,29 @@ impl KittyFramePlan {
             self.frame_payload_bytes = self.frame_payload_bytes.saturating_add(upload_estimate);
         }
 
+        self.place_image(id, cols, rows, fresh)
+    }
+
+    /// Plans an exact residency hit without requiring its raster. An unconfirmed upload must
+    /// go through the ordinary path, which can rebuild and retransmit it.
+    pub(super) fn place_resident(
+        &mut self,
+        cache: &mut ImageCache,
+        image: ResidentImage,
+        cols: u16,
+        rows: u16,
+    ) -> Option<BoxPlacement> {
+        if self.phase != Phase::Open {
+            self.begin_frame();
+        }
+        if self.suspect.contains(&image.id) || !cache.touch_resident(image) {
+            return None;
+        }
+        Some(self.place_image(image.id, cols, rows, false))
+    }
+
+    fn place_image(&mut self, id: u32, cols: u16, rows: u16, fresh: bool) -> BoxPlacement {
+        let size = (cols.min(MAX_PLACEHOLDER_DIM), rows.min(MAX_PLACEHOLDER_DIM));
         if self.frame_sizes.get(&id).is_some_and(|&s| s != size) {
             return self.fall_back(BoxFallback::SizeConflict);
         }

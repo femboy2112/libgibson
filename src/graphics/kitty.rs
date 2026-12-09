@@ -239,6 +239,14 @@ struct Entry {
     /// Kept for the byte compare that makes content, not the hash, the identity.
     raster: RgbaRaster,
     last_used: u64,
+    inserted_at: u64,
+}
+
+/// Identifies one cache entry, even if an evicted wire id is recycled for different pixels.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct ResidentImage {
+    pub(super) id: u32,
+    inserted_at: u64,
 }
 
 /// Content-identity id cache: the same pixels always map to the same id and are uploaded once.
@@ -314,6 +322,26 @@ impl ImageCache {
             .map_or(0, |bytes| std::mem::take(bytes.get_mut()))
     }
 
+    pub(super) fn resident(&self, id: u32) -> Option<ResidentImage> {
+        self.entries.get(&id).map(|entry| ResidentImage {
+            id,
+            inserted_at: entry.inserted_at,
+        })
+    }
+
+    /// Touch the exact entry the caller already resolved to content.
+    pub(super) fn touch_resident(&mut self, image: ResidentImage) -> bool {
+        let Some(entry) = self.entries.get_mut(&image.id) else {
+            return false;
+        };
+        if entry.inserted_at != image.inserted_at {
+            return false;
+        }
+        self.tick += 1;
+        entry.last_used = self.tick;
+        true
+    }
+
     /// Returns the id for `raster` (in `1..=MAX_IMAGE_ID`; without a collision a pure function
     /// of its size, pixels and the optional salt) and the bytes to write before any frame that
     /// shows it. A repeat returns `(same id, None)`.
@@ -380,6 +408,7 @@ impl ImageCache {
                 hash,
                 raster: raster.clone(),
                 last_used: tick,
+                inserted_at: tick,
             },
         );
         self.transmitted.insert(id);
