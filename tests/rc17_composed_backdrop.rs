@@ -92,7 +92,9 @@ fn adapter() -> TerminalGraphicsAdapter {
 }
 
 fn backdrop_at(stage: &StageFrame<()>, x: u16, y: u16) -> Rgb {
-    let origin = stage.snapshot.keys[&Key::named("body")].layout_rect;
+    let origin = stage.snapshot.keys[&Key::named("body")]
+        .layout_rect
+        .expect("the Stage resolved the keyed body");
     stage
         .snapshot
         .pixels
