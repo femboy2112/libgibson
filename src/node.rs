@@ -260,9 +260,9 @@ pub enum FitIntent {
 /// resolved) keeps the per-cell show-through fallback.
 #[derive(Debug, Clone)]
 pub struct StageBake {
-    /// The stage's opaque RGB underlay for this frame, at half-block resolution
-    /// (`width = viewport columns`, `height = 2 * viewport rows`) — the exact pixels the adjacent
-    /// pane renders, so sampling it phase-aligns the show-through with no seam.
+    /// The stage's composed RGB raster for this frame, below semantic foreground and at
+    /// half-block resolution (`width = viewport columns`, `height = 2 * viewport rows`).
+    /// Sampling these pixels phase-aligns show-through with the adjacent raster cells.
     pub underlay: Arc<crate::raster::RgbRaster>,
     /// The body box's resolved absolute top-left in cells, from the driver's own layout. The box's
     /// underlay footprint starts at `(x, 2 * y)` in underlay pixels and spans the whole reserved
