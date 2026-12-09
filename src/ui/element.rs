@@ -168,6 +168,12 @@ pub struct Element<A> {
     /// [`Element::show_through`].
     pub(crate) image_show_through: bool,
     pub(crate) background_inherit: bool,
+    /// Whether [`Element::over_backdrop_text`] was set: carry [`BackgroundIntent::Inherit`] onto
+    /// every INTERIOR text node of the compiled subtree (seam #146), not just the outer node the
+    /// way [`Element::over_backdrop`] does. Composes with `background_inherit`; `false` otherwise.
+    ///
+    /// [`BackgroundIntent::Inherit`]: crate::node::BackgroundIntent::Inherit
+    pub(crate) background_inherit_text: bool,
 }
 impl<A> Element<A> {
     fn new(kind: ElementKind) -> Self {
@@ -198,6 +204,7 @@ impl<A> Element<A> {
             image_fit: crate::node::FitIntent::Contain,
             image_show_through: false,
             background_inherit: false,
+            background_inherit_text: false,
         }
     }
     pub fn child(mut self, child: Self) -> Self {
@@ -402,6 +409,29 @@ impl<A> Element<A> {
     /// [`BackgroundIntent::Inherit`]: crate::node::BackgroundIntent::Inherit
     pub fn over_backdrop(mut self) -> Self {
         self.background_inherit = true;
+        self
+    }
+    /// Composite the INTERIOR text of this element's subtree over whatever is beneath it
+    /// (the generic [`BackgroundIntent::Inherit`] intent, seam #146), reaching text cells that
+    /// [`Element::over_backdrop`] cannot.
+    ///
+    /// `over_backdrop` lowers to the OUTER node only (compile marks `node.over_backdrop()`), so
+    /// when a presenter or a skin bakes an opaque surface background into the resolved styles of
+    /// GRAMMAR-INTERIOR text — a nested nav label, an info-pane body, a semantic chat line —
+    /// that per-cell background is unreachable from the outside. This marks every interior
+    /// [`text`] / label / rich-text / input node `Inherit` while leaving boxes, borders and
+    /// deliberate chrome (status / header / footer) `Paint`, so the interior glyphs ride the
+    /// layer below (a stage underlay) with no opaque backing. It is the [`Element`] analog of
+    /// [`crate::node::Node::over_backdrop_text`], applied during lowering.
+    ///
+    /// For an element tree composited by the MAIN compositor (no standalone surface + raster)
+    /// this is sufficient on its own. Composes with [`Element::over_backdrop`]. Takes effect at
+    /// paint time, so it survives the skin's style overlay. Default = `Paint` stays
+    /// byte-identical for any element that never calls this.
+    ///
+    /// [`BackgroundIntent::Inherit`]: crate::node::BackgroundIntent::Inherit
+    pub fn over_backdrop_text(mut self) -> Self {
+        self.background_inherit_text = true;
         self
     }
     /// Append ordinary local substrate post-processing after semantic motion.
@@ -721,6 +751,10 @@ impl<A> Element<A> {
     /// Whether [`Element::over_backdrop`] was set on this element; `false` otherwise.
     pub fn background_inherit(&self) -> bool {
         self.background_inherit
+    }
+    /// Whether [`Element::over_backdrop_text`] was set on this element; `false` otherwise.
+    pub fn background_inherit_text(&self) -> bool {
+        self.background_inherit_text
     }
 }
 pub fn heading<A>(value: impl Into<String>) -> Element<A> {

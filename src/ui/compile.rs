@@ -1012,6 +1012,13 @@ fn lower_role<A>(
     if el.background_inherit {
         node = node.over_backdrop();
     }
+    // Interior-text variant (seam #146 W2): reach the skin-baked per-cell Norton background on
+    // grammar-INTERIOR text, which `over_backdrop` (outer node only) cannot. Marks every interior
+    // Text/RichText/TextInput node Inherit; boxes/borders/chrome stay Paint. Composes with the
+    // outer-node intent above. Default = Paint byte-identical when unset.
+    if el.background_inherit_text {
+        node = node.over_backdrop_text();
+    }
     if matches!(el.kind, ElementKind::Row | ElementKind::Tabs)
         && el
             .layout

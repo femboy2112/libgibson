@@ -34,6 +34,20 @@
 //! status / header / footer, built separately and not transformed) stays opaque, the
 //! keep-control here. #369 blade goldens are unchanged.
 //!
+//! W2 (seam #146 follow-on) — the LIVING pane. The Human-Chat / installed-stage pane does NOT
+//! take the standalone-surface + raster topology above. It renders a typed `Element` TREE
+//! composited by the MAIN Context compositor (the Inherit-aware one from d249f17): no standalone
+//! `Surface`, no `raster()`. So the NODE-level APIs (`paint_over_backdrop` / `Node::over_backdrop_text`),
+//! applied post-compile inside `paint()`, never run on this path — they are inert there. And the
+//! only ELEMENT-level control, `Element::over_backdrop`, lowers to the OUTER node alone
+//! (compile.rs marks `node.over_backdrop()`), so it cannot reach the skin-baked per-cell Norton
+//! background on grammar-INTERIOR text. The W2 fix is `Element::over_backdrop_text`, the element
+//! analog of `Node::over_backdrop_text`: during lowering it marks every interior text node
+//! `Inherit`, so the main compositor rides the stage with no raster/floor-deferral needed (that
+//! was the standalone-surface problem, which the Living path does not have). Same keep-controls:
+//! boxes / status / header / footer stay `Paint`. The W2 gap-control proves `Element::over_backdrop`
+//! is insufficient for interior text; the W2 guard proves `Element::over_backdrop_text` closes it.
+//!
 //! Discipline: authored RED-first (compiles-and-fails against real types) before the W1 src;
 //! both end-to-end cases went green when the two legs landed, so they now run by DEFAULT as
 //! regression guards — DEATH-TO-NORTON regressed once (that is why W1 exists), and an
@@ -315,6 +329,72 @@ fn over_backdrop_text_interior_rides_the_stage_through_the_blade_path() {
             Some(STAGE_A),
             "{depth:?}: an interior body text cell must ride stage A once over_backdrop_text + \
              paint_over_backdrop land"
+        );
+        assert_ne!(
+            abg, bbg,
+            "{depth:?}: the interior background must track the stage beneath it (A != B)"
+        );
+        assert!(
+            !a.get(gx, gy).unwrap().keep_bg,
+            "{depth:?}: resolved at output, no dangling inherit"
+        );
+    }
+}
+
+// ===========================================================================
+// W2 — the LIVING pane (main-compositor Element path), seam #146 follow-on.
+// ===========================================================================
+
+// ---------------------------------------------------------------------------
+// W2 GAP control (proves the hole, stable truth green before and after): the EXISTING
+// `Element::over_backdrop` lowers to the OUTER node only, so a grammar body's INTERIOR text
+// keeps its skin-baked opaque surface background and does NOT ride the stage in the main
+// compositor. This is the exact gap W2 closes, and it calibrates the probe: `Element::over_backdrop`
+// is not a silent substitute for `over_backdrop_text` on interior text.
+// ---------------------------------------------------------------------------
+#[test]
+fn element_over_backdrop_does_not_reach_interior_text_in_the_main_compositor() {
+    for depth in ADAPTERS {
+        let node = lower(rail_skin(), depth, blade_body().over_backdrop());
+        let s = main_path(node, STAGE_A);
+        let (gx, gy) = find_glyph(&s, "W"); // interior "WIDGET"
+        let bg = s.get(gx, gy).unwrap().style.bg;
+        assert!(
+            bg.is_some(),
+            "{depth:?}: interior text under Element::over_backdrop still paints an opaque cell"
+        );
+        assert_ne!(
+            bg,
+            Some(STAGE_A),
+            "{depth:?}: Element::over_backdrop (outer-node only) cannot reach interior Norton text — \
+             it stays opaque baked surface, not the stage"
+        );
+    }
+}
+
+// ---------------------------------------------------------------------------
+// W2 GUARD (authored RED, green since the W2 fix): the Living path. A grammar-INTERIOR text
+// cell marked with the ELEMENT-level `Element::over_backdrop_text` must ride the stage once the
+// element tree is composited by the MAIN compositor (no standalone surface, no raster) — the
+// topology the Human-Chat pane actually uses. Before the W2 compile-lowering landed, the element
+// flag was set but nothing consumed it (the main compositor saw the opaque baked surface), so the
+// interior cell stayed opaque and A == B. `Element::over_backdrop_text` lowering to
+// `node.over_backdrop_text()` carries the intent to the interior cell; the Inherit-aware main
+// compositor then rides the stage with no floor-deferral. This is the W2 end-to-end regression guard.
+// ---------------------------------------------------------------------------
+#[test]
+fn element_over_backdrop_text_rides_the_stage_through_the_main_compositor() {
+    for depth in ADAPTERS {
+        let a = main_path(lower(rail_skin(), depth, blade_body().over_backdrop_text()), STAGE_A);
+        let b = main_path(lower(rail_skin(), depth, blade_body().over_backdrop_text()), STAGE_B);
+        let (gx, gy) = find_glyph(&a, "W"); // interior "WIDGET"
+        let abg = a.get(gx, gy).unwrap().style.bg;
+        let bbg = b.get(gx, gy).unwrap().style.bg;
+        assert_eq!(
+            abg,
+            Some(STAGE_A),
+            "{depth:?}: an interior body text cell must ride stage A through the main compositor \
+             once Element::over_backdrop_text lowers to the interior nodes"
         );
         assert_ne!(
             abg, bbg,

@@ -106,6 +106,7 @@ fn map_tree<A: 'static, B: 'static>(element: Element<A>, map: Arc<dyn Fn(A) -> B
         image_fit: element.image_fit,
         image_show_through: element.image_show_through,
         background_inherit: element.background_inherit,
+        background_inherit_text: element.background_inherit_text,
     }
 }
 
