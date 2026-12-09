@@ -402,9 +402,9 @@ impl<A> Element<A> {
     /// mono. Distinct from a terminal-default background: it composites over the real
     /// layer beneath, it does not reset to SGR 49.
     ///
-    /// Takes effect at paint time, so it survives the skin's style overlay (which would
-    /// otherwise inject the surface colour as an opaque background). Currently applies to
-    /// text elements ([`text`] / label); a silent no-op elsewhere.
+    /// Takes effect at paint time, after skin styling. On text it inherits each glyph's
+    /// background; on screens and containers it omits their background fill while retaining
+    /// borders and title chrome. It leaves child text styles in place.
     ///
     /// [`BackgroundIntent::Inherit`]: crate::node::BackgroundIntent::Inherit
     pub fn over_backdrop(mut self) -> Self {

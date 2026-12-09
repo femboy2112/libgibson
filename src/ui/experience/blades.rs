@@ -817,6 +817,7 @@ fn compose<A>(
     mono: bool,
     now: Duration,
     color_depth: ColorDepth,
+    inherit_floor: bool,
 ) -> Surface {
     let experience = view.experience;
     let n = experience.destinations.len();
@@ -886,6 +887,24 @@ fn compose<A>(
     } else {
         canvas.raster.to_surface()
     };
+    if inherit_floor {
+        for y in 0..surface.height {
+            for x in 0..surface.width {
+                let px = i32::from(x);
+                let top = 2 * i32::from(y);
+                // A terminal cell can be transparent as a whole. Leave the blade edge and
+                // its shadows intact when either half carries a contribution from the scene.
+                if [top, top + 1].into_iter().all(|sample| {
+                    canvas
+                        .idx(px, sample)
+                        .is_some_and(|i| canvas.owner[i] == NONE)
+                        && canvas.px(px, sample) == canvas.style.background
+                }) {
+                    surface.set_cell(x, y, Cell::transparent());
+                }
+            }
+        }
+    }
 
     // Strip labels for every blade that is not the foremost.
     // (put_text drops any hidden glyph.)
@@ -1141,22 +1160,38 @@ fn paint_body<A>(
     }
 }
 
-impl<A: Clone> Grammar<A> for Blades {
-    fn name(&self) -> &'static str {
-        "BLADES"
-    }
-
-    fn present(
+impl Blades {
+    /// Presents the same blade stack over a host-painted backdrop.
+    ///
+    /// Fully unoccupied raster cells let the host show through. Blade textures, selection,
+    /// shadows, footer controls, and navigation identities stay in the same geometry.
+    pub fn present_on_backdrop<A: Clone>(
         &mut self,
         experience: &Experience<A>,
         state: &PresentationState,
         env: &UiEnvironment,
         now: Duration,
     ) -> Presented<A> {
+        self.present_with_backdrop(experience, state, env, now, true)
+    }
+
+    fn present_with_backdrop<A: Clone>(
+        &mut self,
+        experience: &Experience<A>,
+        state: &PresentationState,
+        env: &UiEnvironment,
+        now: Duration,
+        inherit_floor: bool,
+    ) -> Presented<A> {
+        let floor = if inherit_floor {
+            screen::<A>().over_backdrop()
+        } else {
+            screen::<A>()
+        };
         let active_idx = state.active_index(experience);
         let Some(active) = experience.destinations.get(active_idx) else {
             return Presented::new(
-                screen::<A>().child(text::<A>("(no destinations)")),
+                floor.child(text::<A>("(no destinations)")),
                 PresentationReceipt::new("BLADES", Key::named("∅")),
             );
         };
@@ -1257,6 +1292,7 @@ impl<A: Clone> Grammar<A> for Blades {
             mono,
             now,
             env.color_depth,
+            inherit_floor,
         );
 
         let mut body = column::<A>().gap(0).child(raster::<A>(surface).grow(1.0));
@@ -1270,7 +1306,23 @@ impl<A: Clone> Grammar<A> for Blades {
         } else {
             FrameDemand::fps(60)
         };
-        Presented::new(screen::<A>().child(body), receipt).with_demand(demand)
+        Presented::new(floor.child(body), receipt).with_demand(demand)
+    }
+}
+
+impl<A: Clone> Grammar<A> for Blades {
+    fn name(&self) -> &'static str {
+        "BLADES"
+    }
+
+    fn present(
+        &mut self,
+        experience: &Experience<A>,
+        state: &PresentationState,
+        env: &UiEnvironment,
+        now: Duration,
+    ) -> Presented<A> {
+        self.present_with_backdrop(experience, state, env, now, false)
     }
 
     fn interpret(

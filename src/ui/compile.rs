@@ -445,6 +445,7 @@ fn beveled_window(cx: &PresentationCx, skin: &ResolvedSkin, window: Node) -> Nod
     }
     shadow
 }
+#[allow(clippy::too_many_arguments)]
 fn container(
     cx: &PresentationCx,
     skin: &ResolvedSkin,
@@ -453,6 +454,7 @@ fn container(
     section: usize,
     spacing: (u16, u16),
     elevated: bool,
+    inherit_floor: bool,
 ) -> Node {
     let (padding, gap) = spacing;
     let body = Node::col()
@@ -460,6 +462,13 @@ fn container(
         .padding_axes(padding as f32, 0.0)
         .min_width(0.0)
         .children(children);
+    let floor = |node: Node| {
+        if inherit_floor {
+            node.over_backdrop()
+        } else {
+            node
+        }
+    };
     match skin.chrome {
         Chrome::Window => {
             let window = Node::border_box(skin.border_type, skin.highlight)
@@ -476,7 +485,7 @@ fn container(
                         ),
                 )
                 .child(body);
-            beveled_window(cx, skin, window)
+            beveled_window(cx, skin, floor(window))
         }
         Chrome::Rail => {
             let content = Node::col()
@@ -489,25 +498,31 @@ fn container(
                 )
                 .child(body);
             if elevated {
-                Node::border_box(skin.border_type, skin.border)
-                    .background(skin.surface)
-                    .child(content)
+                floor(
+                    Node::border_box(skin.border_type, skin.border)
+                        .background(skin.surface)
+                        .child(content),
+                )
             } else {
-                Node::col().background(skin.surface).child(content)
+                floor(Node::col().background(skin.surface).child(content))
             }
         }
         Chrome::Editorial => {
-            let content = Node::col()
-                .background(skin.surface)
-                .child(rule(cx, cx.build.environment.width))
-                .child(Node::text(title(cx, value, section), skin.title).height(1.0))
-                .child(body);
+            let content = floor(
+                Node::col()
+                    .background(skin.surface)
+                    .child(rule(cx, cx.build.environment.width))
+                    .child(Node::text(title(cx, value, section), skin.title).height(1.0))
+                    .child(body),
+            );
             if elevated {
                 // A floating annotation needs a visible local boundary even in
                 // Mono, where its paper background matches the dimmed page.
-                Node::border_box(skin.border_type, skin.border)
-                    .background(skin.surface)
-                    .child(content)
+                floor(
+                    Node::border_box(skin.border_type, skin.border)
+                        .background(skin.surface)
+                        .child(content),
+                )
             } else {
                 content
             }
@@ -752,6 +767,7 @@ fn lower_role<A>(
             item_section,
             (padding, gap),
             el.elevation != Elevation::Flat,
+            el.background_inherit,
         ),
         ElementKind::Status(s) => Node::text(
             format!("{} {s}", cx.build.skin.status_marker(el.tone)),
@@ -895,6 +911,7 @@ fn lower_role<A>(
                 item_section,
                 (padding, gap),
                 true,
+                false,
             )
             .percent_width(90.0)
             .max_width(w as f32);
