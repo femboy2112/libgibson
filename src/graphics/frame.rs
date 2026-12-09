@@ -116,6 +116,10 @@ impl KittyFramePlan {
         Self::default()
     }
 
+    pub(super) fn queued_uploads(&self) -> usize {
+        self.frame_uploaded.len()
+    }
+
     /// A plan whose per-frame upload budget is `max_frame_bytes` base64 payload bytes (the
     /// [`CacheLimits::max_frame_bytes`](super::kitty::CacheLimits::max_frame_bytes) value). `0`
     /// means unbudgeted. The terminal adapter builds the plan this way so the live route enforces

@@ -22,6 +22,7 @@ use crate::cell::{Cell, Color, Glyph, Style};
 use crate::raster::RgbaRaster;
 use crate::surface::Surface;
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 /// The placeholder codepoint: a Private Use character the terminal replaces with image pixels.
 pub const PLACEHOLDER: char = '\u{10EEEE}';
@@ -258,6 +259,7 @@ pub struct ImageCache {
     /// terminal even though its residency is unconfirmed), so teardown still frees it.
     transmitted: BTreeSet<u32>,
     tick: u64,
+    hash_bytes: Option<AtomicUsize>,
 }
 
 impl Default for ImageCache {
@@ -278,6 +280,7 @@ impl ImageCache {
             entries: BTreeMap::new(),
             transmitted: BTreeSet::new(),
             tick: 0,
+            hash_bytes: None,
         }
     }
 
@@ -291,11 +294,24 @@ impl ImageCache {
     }
 
     fn keyed_hash(&self, raster: &RgbaRaster) -> u64 {
+        if let Some(bytes) = &self.hash_bytes {
+            bytes.fetch_add(4 + raster.pixels().len() * 4, Ordering::Relaxed);
+        }
         let h = (self.hasher)(raster);
         match self.limits.salt {
             None => h,
             Some(salt) => fnv1a(fnv1a(FNV_OFFSET, &salt.to_le_bytes()), &h.to_le_bytes()),
         }
+    }
+
+    pub(super) fn set_hash_telemetry(&mut self, enabled: bool) {
+        self.hash_bytes = enabled.then(AtomicUsize::default);
+    }
+
+    pub(super) fn take_hash_bytes(&mut self) -> usize {
+        self.hash_bytes
+            .as_mut()
+            .map_or(0, |bytes| std::mem::take(bytes.get_mut()))
     }
 
     /// Returns the id for `raster` (in `1..=MAX_IMAGE_ID`; without a collision a pure function

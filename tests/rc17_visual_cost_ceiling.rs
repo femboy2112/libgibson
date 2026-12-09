@@ -9,8 +9,8 @@
 //!   64 cols × 16 px = 1024, 40 rows × 32 px = 1280 → 1024×1280×4 = 5,242,880 (> 4 MiB: refused)
 //! Here the body's own master is sized to those pixel rectangles directly (the driver-free path),
 //! so the ceiling bites `ImageCache::ensure`'s `max_upload_bytes` exactly as it would the
-//! show-through full-box bake. The show-through-bake variant that produces the same bytes via
-//! `bake_passthrough` is authored for W1 in `tests/rc17_pending/bake_cost_on_hit.rs`.
+//! show-through full-box bake. The separate cache-before-bake witness for that route runs in
+//! `tests/rc17_bake_cost_on_hit.rs`.
 //!
 //! Also carries the libgibson-side EXONERATION control for the "bound master selection" cause:
 //! libgibson is content-addressed, so a changed master at the same key re-selects a new id — which

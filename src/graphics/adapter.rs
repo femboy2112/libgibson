@@ -54,6 +54,18 @@ impl RouteReport {
     }
 }
 
+/// Work planned during the last adaptation, with collection enabled on the adapter.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct FrameTelemetry {
+    /// Full-box keyed backdrop bakes executed on the CPU.
+    pub bake_calls: usize,
+    /// Raster dimension and RGBA bytes fed to content hashing, including repeated probes.
+    pub bytes_hashed: usize,
+    /// Image uploads queued during adaptation. A successful terminal write is a separate event.
+    pub uploads: usize,
+}
+
 /// Readback for one keyed body placed as pixels this frame (kitty living-stage seam,
 /// `femboy2112/libgibson#146` READBACK). It makes the physical-placement route inspectable: an
 /// application can confirm the body resolved to a resident id, see the placeholder cell box the
@@ -108,6 +120,7 @@ pub struct TerminalGraphicsAdapter {
     /// The key of the most recently placed keyed body in the last [`adapt`](Self::adapt), for
     /// [`last_placement`](Self::last_placement).
     last_placement: Option<ImageKey>,
+    telemetry: Option<FrameTelemetry>,
 }
 
 impl Default for TerminalGraphicsAdapter {
@@ -136,7 +149,19 @@ impl TerminalGraphicsAdapter {
             metrics: None,
             placements: BTreeMap::new(),
             last_placement: None,
+            telemetry: None,
         }
+    }
+
+    /// Enables or disables counters for subsequent calls to [Self::adapt].
+    pub fn set_telemetry_enabled(&mut self, enabled: bool) {
+        self.telemetry = enabled.then(FrameTelemetry::default);
+        self.cache.set_hash_telemetry(enabled);
+    }
+
+    /// Counters for the last planned frame, or no value if collection is disabled.
+    pub fn telemetry(&self) -> Option<FrameTelemetry> {
+        self.telemetry
     }
 
     /// Rewrites every pixel-image box in `root` for one frame and returns the route report.
@@ -160,6 +185,9 @@ impl TerminalGraphicsAdapter {
         // The keyed-body readback reflects the latest frame only.
         self.placements.clear();
         self.last_placement = None;
+        if let Some(telemetry) = &mut self.telemetry {
+            *telemetry = FrameTelemetry::default();
+        }
         // Nothing to do unless the tree actually carries a pixel-image box.
         if !has_pixel_source(root) {
             return report;
@@ -176,6 +204,7 @@ impl TerminalGraphicsAdapter {
             metrics,
             placements,
             last_placement,
+            telemetry,
             limits: _,
         } = self;
         adapt_tree(
@@ -187,7 +216,14 @@ impl TerminalGraphicsAdapter {
             placements,
             last_placement,
             &mut report,
+            telemetry,
         );
+        if let Some(telemetry) = telemetry {
+            telemetry.bytes_hashed = cache.take_hash_bytes();
+            if matches!(route, PixelRoute::Pixels) {
+                telemetry.uploads = plan.queued_uploads();
+            }
+        }
         report
     }
 
@@ -210,6 +246,7 @@ impl TerminalGraphicsAdapter {
     pub fn reset(&mut self) {
         self.plan.reset();
         self.cache = ImageCache::with_limits(self.limits);
+        self.cache.set_hash_telemetry(self.telemetry.is_some());
     }
 
     /// Free-delete bytes for every image id this adapter ever transmitted, for teardown
@@ -277,6 +314,7 @@ fn adapt_tree(
     placements: &mut BTreeMap<ImageKey, PlacedImage>,
     last_placement: &mut Option<ImageKey>,
     report: &mut RouteReport,
+    telemetry: &mut Option<FrameTelemetry>,
 ) {
     // Extract everything needed from the (never-removed) `pixel_source` as owned values up front;
     // the immutable borrow ends with the `map` (NLL), leaving `node.children` free to rewrite
@@ -338,9 +376,12 @@ fn adapt_tree(
                         // hand-built node, a keyless/non-stage body) or without metrics, the body
                         // keeps the per-cell show-through fallback below.
                         let baked = match (&stage_bake, metrics) {
-                            (Some(bake), Some(m)) if show_through && !m.is_degenerate() => Some(
-                                Arc::new(bake_passthrough(&raster, bake, m, cols, rows, fit)),
-                            ),
+                            (Some(bake), Some(m)) if show_through && !m.is_degenerate() => {
+                                if let Some(telemetry) = telemetry {
+                                    telemetry.bake_calls += 1;
+                                }
+                                Some(bake_passthrough(&raster, bake, m, cols, rows, fit))
+                            }
                             _ => None,
                         };
                         // A Route-C bake is an opaque image spanning the body's ENTIRE reserved
@@ -348,7 +389,7 @@ fn adapt_tree(
                         // no sub-cell letterbox. An un-baked body keeps the aspect-fitted block
                         // (`place_cols × place_rows`).
                         let (upload, box_cols, box_rows): (&RgbaRaster, u16, u16) = match &baked {
-                            Some(b) => (&**b, cols, rows),
+                            Some(b) => (b, cols, rows),
                             None => (&raster, place_cols, place_rows),
                         };
                         match plan.place(cache, upload, box_cols, box_rows) {
@@ -421,6 +462,7 @@ fn adapt_tree(
             placements,
             last_placement,
             report,
+            telemetry,
         );
     }
 }
