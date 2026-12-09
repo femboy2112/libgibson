@@ -795,6 +795,41 @@ impl Node {
         self
     }
 
+    /// Mark every **text** node in this subtree to ink over the backdrop (seam #146
+    /// "DEATH-TO-NORTON", render-path follow-on): each [`NodeKind::Text`],
+    /// [`NodeKind::RichText`] and [`NodeKind::TextInput`] switches to
+    /// [`BackgroundIntent::Inherit`], while boxes, borders, rasters, rules and every other
+    /// kind keep [`BackgroundIntent::Paint`] untouched.
+    ///
+    /// This is the generic realization of the per-cell text background a skin bakes into its
+    /// styles (`styles.*.bg(surface)`): those grammar-**interior** text cells are built deep
+    /// inside a presenter and cannot be reached by an `Element::over_backdrop` on the outer
+    /// element (lowering applies that intent to the outer node only). Applying this to a
+    /// *compiled* grammar node reaches them, so a body painted into a standalone surface with
+    /// [`crate::paint_over_backdrop`] and composited with a `raster()` rides the stage beneath
+    /// it — the skin's opaque surface colour no longer fills behind the glyphs — while
+    /// deliberate opaque chrome (a filled box, a rail, a status line built separately) stays
+    /// exactly as before.
+    ///
+    /// Idempotent, and a no-op on a subtree with no text. Opt-in: a node never transformed by
+    /// this renders byte-identically to today.
+    pub fn over_backdrop_text(mut self) -> Self {
+        self.ink_text_over_backdrop_in_place();
+        self
+    }
+
+    fn ink_text_over_backdrop_in_place(&mut self) {
+        if matches!(
+            self.kind,
+            NodeKind::Text { .. } | NodeKind::RichText { .. } | NodeKind::TextInput { .. }
+        ) {
+            self.background_intent = BackgroundIntent::Inherit;
+        }
+        for child in &mut self.children {
+            child.ink_text_over_backdrop_in_place();
+        }
+    }
+
     pub fn add_child(&mut self, child: Node) {
         self.children.push(child);
     }

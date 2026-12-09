@@ -172,7 +172,7 @@ pub use node::{
     LayoutStyle, Node, NodeKind, WrapMode,
 };
 pub use numeric::{NumericEdit, NumericError, NumericField, NumericInput, NumericSchemaError};
-pub use painter::{paint, PaintContext};
+pub use painter::{paint, paint_over_backdrop, PaintContext};
 pub use particles::{Particle, ParticleSystem, Rng};
 pub use renderer::{
     AnchorState, FrameReport, InlineResizePolicy, InsertStrategy, ReanchorReport, RenderMode,

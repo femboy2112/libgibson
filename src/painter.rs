@@ -17,8 +17,28 @@ pub struct PaintContext {
 
 /// Paints a laid-out UI node tree onto the target surface.
 pub fn paint(root: &Node, surface: &mut Surface) -> PaintContext {
+    paint_inner(root, surface, false)
+}
+
+/// Paints a laid-out UI node tree onto a **standalone** surface destined to be composited
+/// over a backdrop (seam #146 "DEATH-TO-NORTON", render-path follow-on).
+///
+/// Identical to [`paint`] except that a text node marked [`BackgroundIntent::Inherit`] (see
+/// [`Node::over_backdrop`] / [`Node::over_backdrop_text`]) painted onto this surface's bare
+/// opaque floor (`Surface::new`, `bg == None`) KEEPS its unresolved `keep_bg` flag instead of
+/// settling to `Color::Reset`. The flag then rides the `raster()` blit that composites this
+/// surface onto the real stage, where it resolves against the layer actually beneath — so a
+/// grammar body painted here, then embedded with `raster(..)`, shows the stage through its
+/// per-cell text background rather than the skin's opaque surface colour. A node that paints
+/// its own opaque background (a filled box, or text not marked inherit) is unaffected, so
+/// deliberate chrome stays opaque. Equivalent to [`paint`] for any tree with no inherit text.
+pub fn paint_over_backdrop(root: &Node, surface: &mut Surface) -> PaintContext {
+    paint_inner(root, surface, true)
+}
+
+fn paint_inner(root: &Node, surface: &mut Surface, over_backdrop: bool) -> PaintContext {
     let mut ctx = PaintContext::default();
-    paint_node(root, surface, surface.area(), 0, 0, &mut ctx);
+    paint_node(root, surface, surface.area(), 0, 0, over_backdrop, &mut ctx);
     ctx
 }
 
@@ -116,10 +136,11 @@ fn paint_node(
     clip: Rect,
     ox: i32,
     oy: i32,
+    over_backdrop: bool,
     ctx: &mut PaintContext,
 ) {
     if node.surface_fx.is_empty() {
-        paint_node_contents(node, surface, clip, ox, oy, ctx);
+        paint_node_contents(node, surface, clip, ox, oy, over_backdrop, ctx);
         return;
     }
     let cr = node.computed_rect;
@@ -152,6 +173,7 @@ fn paint_node(
         area,
         -(cr.x as i32),
         -(cr.y as i32),
+        over_backdrop,
         &mut local_ctx,
     );
     crate::surface_fx::SurfaceFx::apply_chain(&node.surface_fx, &mut local);
@@ -166,6 +188,7 @@ fn paint_node_contents(
     clip: Rect,
     ox: i32,
     oy: i32,
+    over_backdrop: bool,
     ctx: &mut PaintContext,
 ) {
     let cr = node.computed_rect;
@@ -200,7 +223,7 @@ fn paint_node_contents(
         let mut scratch = Surface::new_transparent(sw, sh);
         let prev_cursor = ctx.cursor_position.take();
         let scratch_area = scratch.area();
-        paint_node(node, &mut scratch, scratch_area, tx, ty, ctx);
+        paint_node(node, &mut scratch, scratch_area, tx, ty, over_backdrop, ctx);
         surface.blit_transparent_clipped(&scratch, origin_x, origin_y, rect);
         ctx.cursor_position = match ctx.cursor_position.take() {
             Some((cx, cy)) => {
@@ -252,7 +275,14 @@ fn paint_node_contents(
                     // Ink over the backdrop: glyphs become keep_bg cells with no opaque
                     // background, so they ride the layer beneath (seam #146). This survives
                     // the skin style overlay because it is applied here, after styling.
-                    surface.print_str_over_backdrop(rect.x, line_y, line, *style, Some(rect.width));
+                    surface.print_str_over_backdrop(
+                        rect.x,
+                        line_y,
+                        line,
+                        *style,
+                        Some(rect.width),
+                        over_backdrop,
+                    );
                 } else {
                     surface.print_str(rect.x, line_y, line, *style, Some(rect.width));
                 }
@@ -287,6 +317,7 @@ fn paint_node_contents(
                         span.style,
                         Some(max_x.saturating_sub(cur_x)),
                         inherit,
+                        over_backdrop,
                     );
                     cur_x += written;
                     if cut {
@@ -401,6 +432,7 @@ fn paint_node_contents(
                 *cursor_style,
                 *scroll_offset,
                 node.background_intent,
+                over_backdrop,
                 surface,
                 ctx,
             );
@@ -435,7 +467,7 @@ fn paint_node_contents(
         for child in &node.children {
             let (cx, cy) = child_origin(node, child, ox, oy);
             let mut layer = Surface::new_transparent(surface.width, surface.height);
-            paint_node(child, &mut layer, child_clip, cx, cy, ctx);
+            paint_node(child, &mut layer, child_clip, cx, cy, over_backdrop, ctx);
             surface.blit_transparent(&layer);
         }
         return;
@@ -443,7 +475,7 @@ fn paint_node_contents(
 
     for child in &node.children {
         let (cx, cy) = child_origin(node, child, ox, oy);
-        paint_node(child, surface, child_clip, cx, cy, ctx);
+        paint_node(child, surface, child_clip, cx, cy, over_backdrop, ctx);
     }
 }
 
@@ -458,6 +490,7 @@ fn paint_text_input(
     cursor_style: Style,
     scroll_offset: usize,
     background_intent: BackgroundIntent,
+    defer_floor: bool,
     surface: &mut Surface,
     ctx: &mut PaintContext,
 ) {
@@ -486,7 +519,14 @@ fn paint_text_input(
     if total_graphemes == 0 {
         if let Some(ph) = placeholder {
             if inherit {
-                surface.print_str_over_backdrop(rect.x, y, ph, placeholder_style, Some(rect.width));
+                surface.print_str_over_backdrop(
+                    rect.x,
+                    y,
+                    ph,
+                    placeholder_style,
+                    Some(rect.width),
+                    defer_floor,
+                );
             } else {
                 surface.print_str(rect.x, y, ph, placeholder_style, Some(rect.width));
             }
@@ -564,7 +604,7 @@ fn paint_text_input(
             for dx in 0..(g_end - scroll_col) {
                 let blank = Cell::space(style);
                 if inherit {
-                    surface.set_cell_over_backdrop(rect.x + dx as u16, y, blank);
+                    surface.set_cell_over_backdrop(rect.x + dx as u16, y, blank, defer_floor);
                 } else {
                     surface.set_cell(rect.x + dx as u16, y, blank);
                 }
@@ -582,12 +622,12 @@ fn paint_text_input(
         let mut cell_x = rect.x + (g_col - scroll_col) as u16;
         // The glyph under the cursor keeps its deliberate reverse/selection decoration and its
         // opaque cell; every other glyph rides the backdrop when the node asks to inherit.
-        let over_backdrop = inherit && idx != cursor_idx;
+        let ride_backdrop = inherit && idx != cursor_idx;
         for glyph in &cells[first_cell[idx]..first_cell[idx + 1]] {
             let w = glyph.display_width as u16;
             let cell = Cell::new(glyph.clone(), cell_style);
-            if over_backdrop {
-                surface.set_cell_over_backdrop(cell_x, y, cell);
+            if ride_backdrop {
+                surface.set_cell_over_backdrop(cell_x, y, cell, defer_floor);
             } else {
                 surface.set_cell(cell_x, y, cell);
             }
