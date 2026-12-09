@@ -34,13 +34,15 @@
 //! status / header / footer, built separately and not transformed) stays opaque, the
 //! keep-control here. #369 blade goldens are unchanged.
 //!
-//! Discipline: RED-first, authored before any compile. The two end-to-end REDs are
-//! `#[ignore]`d (compiles-and-fails against real types; run with `-- --ignored`) so the
-//! default suite stays green. The GREEN controls calibrate the probe per #143: the positive
-//! control proves the capability + harness are real (the element rides the backdrop in the
-//! main path), the keep-control proves the probe detects an opaque block (Default = Paint
-//! stays opaque through the blade path), and the node-transform control proves
-//! `over_backdrop_text` touches only text — the probe is neither trivially green nor red.
+//! Discipline: authored RED-first (compiles-and-fails against real types) before the W1 src;
+//! both end-to-end cases went green when the two legs landed, so they now run by DEFAULT as
+//! regression guards — DEATH-TO-NORTON regressed once (that is why W1 exists), and an
+//! `#[ignore]`d witness guards nothing in CI. The GREEN controls calibrate the probe per #143:
+//! the positive control proves the capability + harness are real (the element rides the
+//! backdrop in the main path), the keep-control proves the probe detects an opaque block
+//! (Default = Paint stays opaque through the blade path), and the node-transform control
+//! proves `over_backdrop_text` touches only text — the probe is neither trivially green nor
+//! red. The RED→GREEN transition is preserved as a checkpoint in the W1 commit history.
 
 use gibson::cell::{Cell, Color, Style};
 use gibson::layout::compute_layout;
@@ -255,13 +257,13 @@ fn over_backdrop_text_marks_only_interior_text_nodes() {
 }
 
 // ---------------------------------------------------------------------------
-// RED (leg a): through the BLADE PATH an over_backdrop label must ride the stage. RED today:
-// painting into the opaque standalone floor consumes the keep_bg flag (resolves to
-// Color::Reset) before the raster blit, so the cell lands opaque and A == B (both Reset),
-// riding neither stage. `paint_over_backdrop` must preserve the flag over the bare floor.
+// GUARD (leg a; authored RED, green since the W1 fix): through the BLADE PATH an
+// over_backdrop label must ride the stage. Before W1, painting into the opaque standalone
+// floor consumed the keep_bg flag (resolved to Color::Reset) before the raster blit, so the
+// cell landed opaque and A == B (both Reset), riding neither stage. `paint_over_backdrop`
+// preserves the flag over the bare floor; this now passes and guards against regression.
 // ---------------------------------------------------------------------------
 #[test]
-#[ignore = "RED until paint_over_backdrop preserves the inherit flag over the standalone floor (leg a)"]
 fn over_backdrop_blade_label_rides_the_stage_through_the_blade_path() {
     for depth in ADAPTERS {
         let a = blade_path(&lower(rail_skin(), depth, blade_label(true)), STAGE_A);
@@ -286,15 +288,15 @@ fn over_backdrop_blade_label_rides_the_stage_through_the_blade_path() {
 }
 
 // ---------------------------------------------------------------------------
-// RED (leg b-source, end-to-end): a grammar-INTERIOR text cell (unreachable by an outer
-// Element::over_backdrop) must ride the stage once marked with `Node::over_backdrop_text`
-// and painted through the blade path. RED today: even with the node marked Inherit, the
-// standalone paint consumes the flag against the opaque floor, so the interior cell lands
-// opaque (A == B). Needs BOTH legs: over_backdrop_text to carry the intent to the interior
-// cell, and paint_over_backdrop to preserve it to the blit.
+// GUARD (leg b-source, end-to-end; authored RED, green since the W1 fix): a grammar-INTERIOR
+// text cell (unreachable by an outer Element::over_backdrop) must ride the stage once marked
+// with `Node::over_backdrop_text` and painted through the blade path. Before W1, even with the
+// node marked Inherit the standalone paint consumed the flag against the opaque floor, so the
+// interior cell landed opaque (A == B). It takes BOTH legs — over_backdrop_text to carry the
+// intent to the interior cell, and paint_over_backdrop to preserve it to the blit — so this is
+// the end-to-end regression guard for the two legs together.
 // ---------------------------------------------------------------------------
 #[test]
-#[ignore = "RED until both legs land: over_backdrop_text (reach interior) + paint_over_backdrop (preserve flag)"]
 fn over_backdrop_text_interior_rides_the_stage_through_the_blade_path() {
     for depth in ADAPTERS {
         let a = blade_path(
