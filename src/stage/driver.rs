@@ -360,18 +360,6 @@ impl PresentationDriver {
         }
         crate::compute_layout(&mut compiled.node, viewport.0, viewport.1)
             .map_err(|e| StageError::Raster(RasterError::Layout(e)))?;
-        // Route C (seam #146): hand every show-through body the stage context it needs to be baked
-        // into an opaque per-pixel passthrough by the (pre-layout) terminal adapter — the body's
-        // resolved absolute top-left (from the layout just computed) and this frame's opaque RGB
-        // underlay. The adapter already measures `cell_px`, so with these two it samples the real
-        // stage under the body and composites the straight alpha over it: the background comes
-        // through transparent pixels perfectly, continuous with the half-block pane. One underlay
-        // Arc is shared across bodies, and only cloned when a show-through body is present; inert
-        // for every other frame.
-        if has_show_through(&compiled.node) {
-            let underlay_arc = Arc::new(underlay.clone());
-            attach_stage_bake(&mut compiled.node, &underlay_arc, 0, 0);
-        }
         let area = Rect::new(0, 0, viewport.0, viewport.1);
         let mut next = self.clone();
         next.last_now = Some(now);
@@ -462,6 +450,12 @@ impl PresentationDriver {
             planes,
             Some(&poses),
         )?;
+        // Sample the exact raster that the cell route sees, including positioned, clipped and
+        // ordered lower planes. Semantic foreground (including modals) still paints afterward.
+        if has_show_through(&compiled.node) {
+            let backdrop = Arc::new(pixels.clone());
+            attach_stage_bake(&mut compiled.node, &backdrop, 0, 0);
+        }
         let raster_cells = Arc::new(raster_cells);
         let mut cells = raster_cells.as_ref().clone();
         let paint = crate::paint(&compiled.node, &mut cells);
