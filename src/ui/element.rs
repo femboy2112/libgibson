@@ -387,10 +387,10 @@ impl<A> Element<A> {
     /// shimmer gradient) shows through the body's transparent regions and the margins with no
     /// rectangle edge. No colour argument: the background is the stage's, not the box's.
     ///
-    /// Like [`Element::placeholder`] it is a silent no-op on any other element kind; and like the
-    /// rest of the seam it is **inert for the cell fallback** — a terminal without kitty pixels
-    /// renders byte-identically whether or not it is set. Unset (the default) is exactly today's
-    /// behaviour.
+    /// A terminal adapter can also sample the Stage backdrop into the cell fallback when the
+    /// presentation driver resolved this body's placement. Bare image elements outside a Stage,
+    /// monochrome fallbacks and elements without a pixel source keep their ordinary cell route.
+    /// Like [`Element::placeholder`], this flag is inert on other element kinds.
     pub fn show_through(mut self) -> Self {
         self.image_show_through = true;
         self

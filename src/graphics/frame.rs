@@ -273,7 +273,7 @@ impl KittyFramePlan {
         }
     }
 
-    fn fall_back(&mut self, why: BoxFallback) -> BoxPlacement {
+    pub(super) fn fall_back(&mut self, why: BoxFallback) -> BoxPlacement {
         self.fallbacks.push(why);
         BoxPlacement::Fallback(why)
     }

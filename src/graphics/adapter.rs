@@ -6,8 +6,9 @@
 //! One call to [`adapt`](TerminalGraphicsAdapter::adapt) rewrites every pixel-image box in a
 //! lowered node tree **before layout**: on the pixel route it queues the frame's graphics
 //! bytes and swaps the box's fitted cells for kitty placeholder cells; on fallback it leaves
-//! the fitted cells exactly as the cell path lowered them, so a non-pixel build is
-//! byte-identical. The renderer then drains [`take_graphics`](TerminalGraphicsAdapter::take_graphics)
+//! the fitted cells. Stage-resolved show-through bodies instead composite their cell fallback
+//! over the same backdrop as their pixel route. The renderer then drains
+//! [`take_graphics`](TerminalGraphicsAdapter::take_graphics)
 //! into its transaction ahead of the frame's cell bytes and, once the write succeeds, calls
 //! [`commit`](TerminalGraphicsAdapter::commit).
 
@@ -247,6 +248,7 @@ impl TerminalGraphicsAdapter {
             root,
             route,
             *metrics,
+            depth != ColorDepth::Mono,
             cache,
             plan,
             placements,
@@ -349,6 +351,7 @@ fn adapt_tree(
     node: &mut Node,
     route: PixelRoute,
     metrics: Option<PhysicalMetrics>,
+    color_cells: bool,
     cache: &mut ImageCache,
     plan: &mut KittyFramePlan,
     placements: &mut BTreeMap<ImageKey, PlacedImage>,
@@ -356,7 +359,7 @@ fn adapt_tree(
     report: &mut RouteReport,
     telemetry: &mut Option<FrameTelemetry>,
     stage_bakes: &mut BTreeMap<u32, ResidentStageBake>,
-    max_retained_input_bytes: usize,
+    max_upload_bytes: usize,
 ) {
     // Extract everything needed from the (never-removed) `pixel_source` as owned values up front;
     // the immutable borrow ends with the `map` (NLL), leaving `node.children` free to rewrite
@@ -375,9 +378,20 @@ fn adapt_tree(
             )
         })
     {
+        let fallback_cells = || match stage_bake
+            .as_ref()
+            .filter(|_| color_cells && show_through && cols != 0 && rows != 0)
+        {
+            Some(bake) => {
+                let size = (u32::from(cols), 2 * u32::from(rows));
+                let composed = compose_passthrough(&raster, bake, size, (cols, rows));
+                vec![Node::raster(composed.to_surface())]
+            }
+            None => fallback,
+        };
         match route {
             PixelRoute::Fallback(reason) => {
-                node.children = fallback;
+                node.children = fallback_cells();
                 report.boxes.push(BoxRoute::RouteFallback(reason));
             }
             PixelRoute::Pixels => {
@@ -401,7 +415,7 @@ fn adapt_tree(
                 match plan_box {
                     // A keyed body with no usable metric: keep the truthful cell fallback.
                     None => {
-                        node.children = fallback;
+                        node.children = fallback_cells();
                         report
                             .boxes
                             .push(BoxRoute::PlanFallback(BoxFallback::NoMetrics));
@@ -432,7 +446,7 @@ fn adapt_tree(
                                     cache,
                                     stage_bakes,
                                     telemetry,
-                                    max_retained_input_bytes,
+                                    max_upload_bytes,
                                 );
                                 (placement, Some(uploaded_px))
                             }
@@ -485,7 +499,7 @@ fn adapt_tree(
                                 report.boxes.push(BoxRoute::Pixels { id });
                             }
                             BoxPlacement::Fallback(why) => {
-                                node.children = fallback;
+                                node.children = fallback_cells();
                                 report.boxes.push(BoxRoute::PlanFallback(why));
                             }
                         }
@@ -499,6 +513,7 @@ fn adapt_tree(
             child,
             route,
             metrics,
+            color_cells,
             cache,
             plan,
             placements,
@@ -506,7 +521,7 @@ fn adapt_tree(
             report,
             telemetry,
             stage_bakes,
-            max_retained_input_bytes,
+            max_upload_bytes,
         );
     }
 }
@@ -517,9 +532,19 @@ fn place_stage_bake(
     cache: &mut ImageCache,
     stage_bakes: &mut BTreeMap<u32, ResidentStageBake>,
     telemetry: &mut Option<FrameTelemetry>,
-    max_retained_input_bytes: usize,
+    max_upload_bytes: usize,
 ) -> (BoxPlacement, (u32, u32)) {
     let (cols, rows) = input.cells;
+    let (width, height) = bake_size(input.metrics, cols, rows);
+    let max_axis = u32::from(MAX_RASTER_DIMENSION);
+    if cols > MAX_PLACEHOLDER_DIM
+        || rows > MAX_PLACEHOLDER_DIM
+        || width > max_axis
+        || height > max_axis
+        || u64::from(width) * u64::from(height) * 4 > max_upload_bytes as u64
+    {
+        return (plan.fall_back(BoxFallback::Refused), (0, 0));
+    }
     // A dropped write, recycled wire id or missing entry must use the ordinary upload path.
     for bake in stage_bakes.values() {
         if bake.matches(&input) {
@@ -545,7 +570,7 @@ fn place_stage_bake(
     if let BoxPlacement::Pixels { id, .. } = &placement {
         let input_bytes = input.master.pixels().len() * 4 + input.stage.underlay.pixels().len() * 3;
         // Bound retained source memory as well as memo count (one per cache image).
-        if input_bytes <= max_retained_input_bytes {
+        if input_bytes <= max_upload_bytes {
             if let Some(image) = cache.resident(*id) {
                 stage_bakes.insert(
                     *id,
@@ -649,15 +674,32 @@ fn bake_passthrough(
     rows: u16,
     _fit: FitIntent,
 ) -> RgbaRaster {
-    // The full reserved box at screen resolution, bounded by the raster ceiling. `metrics` is
-    // non-degenerate (the caller checks), so both cell axes are nonzero.
-    let (cell_w, cell_h) = metrics.cell_px;
-    let box_w = (u32::from(cols) * u32::from(cell_w)).min(u32::from(MAX_RASTER_DIMENSION));
-    let box_h = (u32::from(rows) * u32::from(cell_h)).min(u32::from(MAX_RASTER_DIMENSION));
+    let (box_w, box_h) = bake_size(metrics, cols, rows);
     if box_w == 0 || box_h == 0 {
         return master.clone();
     }
+    let composed = compose_passthrough(master, bake, (box_w, box_h), (cols, rows));
+    RgbaRaster::from_rgb(&composed)
+}
 
+fn bake_size(metrics: PhysicalMetrics, cols: u16, rows: u16) -> (u32, u32) {
+    let (cell_w, cell_h) = metrics.cell_px;
+    (
+        u32::from(cols) * u32::from(cell_w),
+        u32::from(rows) * u32::from(cell_h),
+    )
+}
+
+/// Samples the resolved Stage layer and the same contain-fit source into a destination lattice.
+fn compose_passthrough(
+    master: &RgbaRaster,
+    bake: &StageBake,
+    size: (u32, u32),
+    cells: (u16, u16),
+) -> RgbRaster {
+    let (cols, rows) = cells;
+    let cap = u32::from(MAX_RASTER_DIMENSION);
+    let (box_w, box_h) = (size.0.min(cap), size.1.min(cap));
     let underlay = bake.underlay.as_ref();
     let (uw, uh) = (i32::from(underlay.width()), i32::from(underlay.height()));
     // The box's footprint in underlay (half-block) pixels, anchored at the body's resolved
@@ -702,7 +744,7 @@ fn bake_passthrough(
         let figure = downscale_area(master, disp_w as u16, disp_h as u16);
         composite_over(&mut bg, &figure, 0, 0);
     }
-    RgbaRaster::from_rgb(&bg)
+    bg
 }
 
 #[cfg(test)]

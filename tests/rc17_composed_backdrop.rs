@@ -1,7 +1,8 @@
 //! RC17 Stage-to-Kitty lower-plane compositing witness (#146).
 
-use gibson::graphics::adapter::TerminalGraphicsAdapter;
-use gibson::graphics::kitty::kitty_transmit_rgba;
+use gibson::graphics::adapter::{BoxRoute, TerminalGraphicsAdapter};
+use gibson::graphics::frame::BoxFallback;
+use gibson::graphics::kitty::{kitty_transmit_rgba, FallbackReason};
 use gibson::graphics::metrics::PhysicalMetrics;
 use gibson::raster::{Rgb, RgbRaster, RgbaRaster};
 use gibson::stage::{
@@ -9,7 +10,7 @@ use gibson::stage::{
     StageFrame,
 };
 use gibson::ui::prelude::*;
-use gibson::{Capability, ColorDepth, FitIntent, ImageKey};
+use gibson::{Capability, Color, ColorDepth, FitIntent, ImageKey, Surface};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -166,4 +167,61 @@ fn moved_lower_plane_appears_through_figure_and_margin() {
     assert_eq!(backdrop_at(&right, 14, 4), LOWER_PLANE);
     assert_eq!(backdrop_at(&right, 19, 4), LOWER_PLANE);
     assert_upload_matches_stage(&mut adapter, &right);
+}
+
+#[test]
+fn cell_routes_composite_the_master_over_the_resolved_backdrop() {
+    let high_dpi = PhysicalMetrics::from_window_size((80 * VIEWPORT.0, 120 * VIEWPORT.1), VIEWPORT);
+    let stage = stage_frame(Some(-3));
+    let origin = stage.snapshot.keys[&Key::named("body")]
+        .layout_rect
+        .unwrap();
+    for (capability, metrics, expected) in [
+        (
+            Capability::Unsupported,
+            None,
+            BoxRoute::RouteFallback(FallbackReason::Unsupported),
+        ),
+        (
+            Capability::Supported,
+            None,
+            BoxRoute::PlanFallback(BoxFallback::NoMetrics),
+        ),
+        (
+            Capability::Supported,
+            Some(high_dpi),
+            BoxRoute::PlanFallback(BoxFallback::Refused),
+        ),
+    ] {
+        let mut root = stage.to_node();
+        let mut adapter = TerminalGraphicsAdapter::new();
+        adapter.set_telemetry_enabled(true);
+        adapter.set_physical_metrics(metrics);
+        let report = adapter.adapt(&mut root, capability, ColorDepth::TrueColor, false, |_| {
+            None
+        });
+        assert_eq!(report.boxes, vec![expected]);
+        assert!(adapter.take_graphics().is_empty());
+        let telemetry = adapter.telemetry().unwrap();
+        assert_eq!(
+            telemetry.bake_calls, 0,
+            "no full-box pixel bake on fallback"
+        );
+        assert_eq!(telemetry.uploads, 0);
+
+        gibson::compute_layout(&mut root, VIEWPORT.0, VIEWPORT.1).unwrap();
+        let mut surface = Surface::new(VIEWPORT.0, VIEWPORT.1);
+        gibson::paint(&root, &mut surface);
+        for (x, y, rgb) in [
+            (0, 0, FIGURE),
+            (4, 2, LOWER_PLANE),
+            (14, 2, LOWER_PLANE),
+            (19, 2, BACKDROP),
+        ] {
+            let cell = surface.get(origin.x + x, origin.y + y).unwrap();
+            let color = Some(Color::Rgb(rgb.0, rgb.1, rgb.2));
+            assert_eq!(cell.style.fg, color, "{expected:?}, cell ({x}, {y})");
+            assert_eq!(cell.style.bg, color, "{expected:?}, cell ({x}, {y})");
+        }
+    }
 }
