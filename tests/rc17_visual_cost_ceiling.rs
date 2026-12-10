@@ -1,29 +1,4 @@
-//! RC17 W0 — compositing cost & the upload ceiling (GOD, Operation INTEGRATED MINERVA;
-//! `handoffs/rc17/VISUAL.md` delivery item 4 "qualify compositing and cost"; libgibson #133/#143
-//! performance gates, #139 truthful fallback). Headless — drives the real `d249f17`
-//! [`TerminalGraphicsAdapter`] and sets [`PhysicalMetrics`] by hand, no terminal syscall.
-//!
-//! VISUAL.md's cost arithmetic, verbatim: "For a 64×40 box, 8×16-pixel cells require 1,310,720 raw
-//! bytes. Cells of 16×32 pixels require 5,242,880, beyond the default 4 MiB upload ceiling."
-//!   64 cols × 8 px = 512, 40 rows × 16 px = 640  → 512×640×4 = 1,310,720  (< 4 MiB: placeable)
-//!   64 cols × 16 px = 1024, 40 rows × 32 px = 1280 → 1024×1280×4 = 5,242,880 (> 4 MiB: refused)
-//! Here the body's own master is sized to those pixel rectangles directly (the driver-free path),
-//! so the ceiling bites `ImageCache::ensure`'s `max_upload_bytes` exactly as it would the
-//! show-through full-box bake. The separate cache-before-bake witness for that route runs in
-//! `tests/rc17_bake_cost_on_hit.rs`.
-//!
-//! Also carries the libgibson-side EXONERATION control for the "bound master selection" cause:
-//! libgibson is content-addressed, so a changed master at the same key re-selects a new id — which
-//! localizes a STUCK master to the consumer's binding (Minerva `master_body()`'s process-wide
-//! `OnceLock`), NOT libgibson. The Minerva-side RED is its own packet.
-//!
-//! PREDICTED DISPOSITION (UNCONFIRMED — authored under the W0 "no compile" rule; confirm under the
-//! granted heavy slot):
-//!   * `over_ceiling_body_is_refused_today_and_keeps_cell_fallback` — GREEN (characterizes the cliff)
-//!   * `under_ceiling_body_places_as_pixels` — GREEN (positive control: detects the ceiling specifically)
-//!   * `changed_master_at_same_key_re_selects_content_addressed` — GREEN (bound-master exoneration)
-//!   * `over_ceiling_body_presents_as_pixels_via_bounded_or_downscaled_path` — RED, `#[ignore]`d
-//!     (the W1 target: bounded tiles / lower-resolution whole image with preserved aspect).
+//! Keyed and keyless upload ceilings. The Stage/alpha path has its own destination witness.
 
 use gibson::graphics::adapter::{BoxRoute, PlacedImage, RouteReport, TerminalGraphicsAdapter};
 use gibson::graphics::frame::BoxFallback;
@@ -65,10 +40,12 @@ fn compile_box(
     key: ImageKey,
     fit: FitIntent,
 ) -> Compiled<()> {
-    let tree = column::<()>()
-        .width(80)
-        .height(48)
-        .child(pixel_image_keyed(Arc::clone(source), cells, key, fit));
+    let tree = column::<()>().width(80).height(48).child(pixel_image_keyed(
+        Arc::clone(source),
+        cells,
+        key,
+        fit,
+    ));
     let mut ui: UiRuntime<()> = UiRuntime::new(skins::SWISS_SIGNAL);
     ui.frame(
         &tree,
@@ -83,7 +60,13 @@ fn compile_box(
 }
 
 fn adapt(adapter: &mut TerminalGraphicsAdapter, node: &mut Node) -> RouteReport {
-    adapter.adapt(node, Capability::Supported, ColorDepth::TrueColor, false, |_| None)
+    adapter.adapt(
+        node,
+        Capability::Supported,
+        ColorDepth::TrueColor,
+        false,
+        |_| None,
+    )
 }
 
 /// 16×32 px/cell on an 80×48 frame — the high-DPI metric that pushes a 64×40 full box over 4 MiB.
@@ -100,12 +83,21 @@ fn metric_8x16() -> PhysicalMetrics {
 // -------------------------------------------------------------------------------------------------
 
 #[test]
-fn over_ceiling_body_is_refused_today_and_keeps_cell_fallback() {
+fn over_ceiling_keyless_body_is_refused_and_keeps_cell_fallback() {
     // 64×40 box at 16×32 px/cell = 1024×1280 px = 5,242,880 B > 4 MiB.
     let master = opaque(1024, 1280);
-    assert!(raw_bytes(master.width(), master.height()) > CEILING, "arithmetic: over the ceiling");
+    assert!(
+        raw_bytes(master.width(), master.height()) > CEILING,
+        "arithmetic: over the ceiling"
+    );
 
     let mut c = compile_box(&master, (64, 40), ImageKey(1), FitIntent::Contain);
+    // Legacy keyless pixel boxes retain full-content upload semantics.
+    c.node.children[0]
+        .pixel_source
+        .as_mut()
+        .expect("image source")
+        .key = None;
     let mut a = TerminalGraphicsAdapter::new();
     a.set_physical_metrics(Some(metric_16x32()));
 
@@ -125,7 +117,10 @@ fn over_ceiling_body_is_refused_today_and_keeps_cell_fallback() {
 fn under_ceiling_body_places_as_pixels() {
     // Same 64×40 box at 8×16 px/cell = 512×640 px = 1,310,720 B < 4 MiB.
     let master = opaque(512, 640);
-    assert!(raw_bytes(master.width(), master.height()) < CEILING, "arithmetic: under the ceiling");
+    assert!(
+        raw_bytes(master.width(), master.height()) < CEILING,
+        "arithmetic: under the ceiling"
+    );
 
     let mut c = compile_box(&master, (64, 40), ImageKey(2), FitIntent::Contain);
     let mut a = TerminalGraphicsAdapter::new();
@@ -148,7 +143,10 @@ fn under_ceiling_body_places_as_pixels() {
 fn changed_master_at_same_key_re_selects_content_addressed() {
     let (a_src, b_src, _) = fine_pair(); // two distinct masters, same dimensions
     let mut a = TerminalGraphicsAdapter::new();
-    a.set_physical_metrics(Some(PhysicalMetrics::from_window_size((960, 576), (80, 48))));
+    a.set_physical_metrics(Some(PhysicalMetrics::from_window_size(
+        (960, 576),
+        (80, 48),
+    )));
 
     // Frame 1: master A at key 1.
     let mut f1 = compile_box(&a_src, (40, 12), ImageKey(1), FitIntent::Contain);
@@ -169,14 +167,7 @@ fn changed_master_at_same_key_re_selects_content_addressed() {
     );
 }
 
-// -------------------------------------------------------------------------------------------------
-// RED (W1 target): an over-ceiling body must still reach the eye as pixels, not vanish to cells.
-// -------------------------------------------------------------------------------------------------
-
 #[test]
-#[ignore = "RED until W1: VISUAL.md #4 'bounded tiles or a lower-resolution whole image with \
-            preserved aspect' — today an over-ceiling body drops to the cell fallback (Refused). \
-            Run with `--ignored` to see the red; lift when the W1 bounded/downscaled path lands."]
 fn over_ceiling_body_presents_as_pixels_via_bounded_or_downscaled_path() {
     let master = opaque(1024, 1280);
     let mut c = compile_box(&master, (64, 40), ImageKey(3), FitIntent::Contain);
@@ -186,15 +177,14 @@ fn over_ceiling_body_presents_as_pixels_via_bounded_or_downscaled_path() {
     let report = adapt(&mut a, &mut c.node);
     assert!(
         report.any_pixels(),
-        "W1: an over-ceiling body must still present as pixels (bounded tiles or downscaled whole \
+        "an over-ceiling keyed body must still present as pixels (bounded tiles or downscaled whole \
          image), not vanish to the cell fallback",
     );
     let placed: PlacedImage = a
         .last_placement()
         .expect("W1 places a bounded/downscaled image for the over-ceiling body");
 
-    let uploaded_bytes =
-        u64::from(placed.uploaded_px.0) * u64::from(placed.uploaded_px.1) * 4;
+    let uploaded_bytes = u64::from(placed.uploaded_px.0) * u64::from(placed.uploaded_px.1) * 4;
     assert!(
         uploaded_bytes <= CEILING as u64,
         "W1 keeps the actual upload within the 4 MiB ceiling (uploaded {:?})",

@@ -121,6 +121,14 @@ impl KittyFramePlan {
         self.frame_uploaded.len()
     }
 
+    pub(super) fn is_upload_queued(&self, id: u32) -> bool {
+        self.frame_uploaded.contains(&id)
+    }
+
+    pub(super) fn upload_payload_bytes(&self) -> usize {
+        self.frame_payload_bytes
+    }
+
     /// A plan whose per-frame upload budget is `max_frame_bytes` base64 payload bytes (the
     /// [`CacheLimits::max_frame_bytes`](super::kitty::CacheLimits::max_frame_bytes) value). `0`
     /// means unbudgeted. The terminal adapter builds the plan this way so the live route enforces
@@ -176,12 +184,9 @@ impl KittyFramePlan {
         // first upload of a frame is always admitted (`frame_payload_bytes == 0`), so an image
         // larger than the whole budget still makes progress instead of never appearing. A hit or
         // a refused image reports 0 payload and is never deferred for budget.
-        let upload_estimate = if self.frame_budget_bytes != 0 {
-            cache.would_upload_payload_bytes(raster)
-        } else {
-            0
-        };
-        if upload_estimate != 0
+        let upload_estimate = cache.upload_payload_bytes(raster, |id| self.suspect.contains(&id));
+        if self.frame_budget_bytes != 0
+            && upload_estimate != 0
             && self.frame_payload_bytes != 0
             && self.frame_payload_bytes.saturating_add(upload_estimate) > self.frame_budget_bytes
         {
@@ -215,10 +220,7 @@ impl KittyFramePlan {
             self.uploads.extend_from_slice(&bytes);
             self.frame_uploaded.push(id);
             self.suspect.remove(&id);
-            // Charge this fresh upload's base64 payload against the frame budget. `upload_estimate`
-            // is the payload the budget peek measured; it is 0 both when the budget is disabled
-            // and on the suspect re-upload path (the content read as resident at peek time), so
-            // that path under-counts rather than over-defers — safe for the bound.
+            // Charge this fresh upload's base64 payload, including an abandoned upload retry.
             self.frame_payload_bytes = self.frame_payload_bytes.saturating_add(upload_estimate);
         }
 

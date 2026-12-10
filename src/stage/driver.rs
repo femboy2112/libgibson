@@ -26,8 +26,10 @@
 //! frame.snapshot.frame_report = Some(ctx.last_frame_report());
 //! # Ok::<(), Box<dyn std::error::Error>>(())
 //! ```
-use super::raster_plane::{self, RasterAnchor, RasterError, RasterLimits, RasterPlane};
-use crate::raster::RgbRaster;
+use super::raster_plane::{
+    self, NativeBackdrop, RasterAnchor, RasterError, RasterLimits, RasterPlane,
+};
+use crate::raster::{downscale_area_by, RgbRaster, MAX_RASTER_DIMENSION};
 use crate::ui::experience::FrameDemand;
 use crate::ui::{Compiled, ElementState, Key, MotionPreference, PaintedRegion, ResolvedTarget};
 use crate::{FrameReport, Node, Rect, Surface};
@@ -72,6 +74,8 @@ pub struct SourceDemand {
 pub struct FrameParts<'a, A> {
     pub compiled: Compiled<A>,
     pub viewport: (u16, u16),
+    /// Half-block raster for `resolve_frame`, or the original RGB viewport source for
+    /// `resolve_frame_from_source`.
     pub underlay: &'a RgbRaster,
     pub planes: &'a [RasterPlane],
     pub focus: Option<&'a Key>,
@@ -184,20 +188,38 @@ fn has_show_through(node: &Node) -> bool {
 /// under a scrolled viewport or an absolutely-positioned ancestor is still sampled at the absolute
 /// cell it is finally painted at. In ordinary flow the accumulator stays zero and the absolute
 /// origin is the node's own `computed_rect`.
-fn attach_stage_bake(node: &mut Node, underlay: &Arc<RgbRaster>, ox: i32, oy: i32) {
+fn attach_stage_bake(
+    node: &mut Node,
+    underlay: &Arc<RgbRaster>,
+    native: &Option<Arc<NativeBackdrop>>,
+    clip: Rect,
+    ox: i32,
+    oy: i32,
+) {
     let abs_x = (i32::from(node.computed_rect.x)).saturating_add(ox).max(0) as u16;
     let abs_y = (i32::from(node.computed_rect.y)).saturating_add(oy).max(0) as u16;
+    let visible = crate::painter::visible_rect(node, clip, ox, oy);
+    let children_clip = crate::painter::child_clip_rect(node, visible);
     if let Some(ps) = node.pixel_source.as_mut() {
         if ps.show_through {
             ps.stage_bake = Some(crate::node::StageBake {
                 underlay: Arc::clone(underlay),
                 origin_cells: (abs_x, abs_y),
+                visible_cells: Some(visible),
+                native: native.clone(),
             });
         }
     }
     for i in 0..node.children.len() {
         let (cx, cy) = crate::painter::child_origin(node, &node.children[i], ox, oy);
-        attach_stage_bake(&mut node.children[i], underlay, cx, cy);
+        attach_stage_bake(
+            &mut node.children[i],
+            underlay,
+            native,
+            children_clip,
+            cx,
+            cy,
+        );
     }
 }
 
@@ -292,6 +314,84 @@ impl PresentationDriver {
         &mut self,
         now: Duration,
         parts: FrameParts<'_, A>,
+        limits: RasterLimits,
+    ) -> Result<StageFrame<A>, StageError> {
+        self.resolve(now, parts, None, limits)
+    }
+
+    /// Resolves one frame from an original RGB raster mapped across the viewport.
+    ///
+    /// Cell rendering uses an area-filtered half-block sample. The native show-through route
+    /// retains the original base and the ordered, clipped lower planes until it samples its
+    /// own destination. Semantic text, focus and input use the same compiled tree in both
+    /// cases. This does not turn the entire viewport into a terminal image.
+    pub fn resolve_frame_from_source<A>(
+        &mut self,
+        now: Duration,
+        parts: FrameParts<'_, A>,
+        mut limits: RasterLimits,
+    ) -> Result<StageFrame<A>, StageError> {
+        let original = parts.underlay;
+        let (w, h) = parts.viewport;
+        let ph = h.checked_mul(2).filter(|&n| n <= MAX_RASTER_DIMENSION);
+        let Some(ph) = ph.filter(|&n| n != 0 && w != 0 && w <= MAX_RASTER_DIMENSION) else {
+            return Err(RasterError::Viewport.into());
+        };
+        if original.pixels().is_empty() {
+            return Err(RasterError::Viewport.into());
+        }
+        if (original.width(), original.height()) == (w, ph) {
+            return self.resolve(now, parts, None, limits);
+        }
+        limits.pixels = limits
+            .pixels
+            .checked_sub(original.pixels().len() as u64 + u64::from(w) * u64::from(ph))
+            .ok_or(RasterError::Budget)?;
+        if u64::from(w) * u64::from(ph) > limits.pixels {
+            return Err(RasterError::Budget.into());
+        }
+        let cell_rgba = downscale_area_by(
+            original.width(),
+            original.height(),
+            |i| {
+                let (r, g, b) = original.pixels()[i];
+                [r, g, b, 255]
+            },
+            w,
+            ph,
+        );
+        let mut sampled = RgbRaster::new(w, ph);
+        for (dst, &[r, g, b, _]) in sampled.pixels_mut().iter_mut().zip(cell_rgba.pixels()) {
+            *dst = (r, g, b);
+        }
+        let FrameParts {
+            compiled,
+            viewport,
+            planes,
+            focus,
+            demands,
+            omissions,
+            motion,
+            ..
+        } = parts;
+        let parts = FrameParts {
+            compiled,
+            viewport,
+            underlay: &sampled,
+            planes,
+            focus,
+            demands,
+            omissions,
+            motion,
+        };
+        self.resolve(now, parts, Some(original), limits)
+    }
+
+    fn resolve<A>(
+        &mut self,
+        now: Duration,
+        parts: FrameParts<'_, A>,
+        native_source: Option<&RgbRaster>,
         limits: RasterLimits,
     ) -> Result<StageFrame<A>, StageError> {
         if self.last_now.is_some_and(|old| now < old) {
@@ -454,7 +554,9 @@ impl PresentationDriver {
         // ordered lower planes. Semantic foreground (including modals) still paints afterward.
         if has_show_through(&compiled.node) {
             let backdrop = Arc::new(pixels.clone());
-            attach_stage_bake(&mut compiled.node, &backdrop, 0, 0);
+            let native = native_source
+                .map(|source| Arc::new(NativeBackdrop::new(viewport, source, planes, &placements)));
+            attach_stage_bake(&mut compiled.node, &backdrop, &native, area, 0, 0);
         }
         let raster_cells = Arc::new(raster_cells);
         let mut cells = raster_cells.as_ref().clone();

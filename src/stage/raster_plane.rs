@@ -1,5 +1,5 @@
 //! Resolved RGB composition. All signed placement is in raster pixels.
-use crate::raster::{composite_over, RgbRaster, RgbaRaster, MAX_RASTER_DIMENSION};
+use crate::raster::{composite_over, over_pixel, Rgb, RgbRaster, RgbaRaster, MAX_RASTER_DIMENSION};
 use crate::ui::{Compiled, Key};
 use crate::{layout, painter, Node, Rect, Surface};
 use std::collections::BTreeMap;
@@ -88,6 +88,82 @@ pub struct ResolvedRaster {
     pub surface: Surface,
     /// Plane geometry in actual paint order, including fully clipped planes.
     pub placements: Vec<RasterPlacement>,
+}
+
+/// The opaque base and exact resolved lower planes before cell quantization.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct NativeBackdrop {
+    viewport: (u16, u16),
+    base: RgbRaster,
+    layers: Vec<(RasterPlacement, Arc<RgbaRaster>)>,
+}
+
+impl NativeBackdrop {
+    pub(super) fn new(
+        viewport: (u16, u16),
+        base: &RgbRaster,
+        planes: &[RasterPlane],
+        placements: &[RasterPlacement],
+    ) -> Self {
+        Self {
+            viewport,
+            base: base.clone(),
+            layers: placements
+                .iter()
+                .filter(|p| !p.clip_px.is_empty())
+                .map(|p| (p.clone(), Arc::clone(&planes[p.plane].source)))
+                .collect(),
+        }
+    }
+
+    pub(crate) fn retained_bytes(&self) -> usize {
+        self.base.pixels().len() * 3
+            + self
+                .layers
+                .iter()
+                .map(|(_, src)| src.pixels().len() * 4)
+                .sum::<usize>()
+    }
+
+    /// Sample at the centre of a destination pixel in the body's logical footprint. A dense
+    /// base maps across the viewport and keeps its own raster above the half-block lattice.
+    /// Lower planes retain the exact logical-pixel mapping and clips of the cell realization.
+    pub(crate) fn sample(
+        &self,
+        origin: (u16, u16),
+        cells: (u16, u16),
+        point: (u32, u32),
+        size: (u16, u16),
+    ) -> Rgb {
+        let coordinate = |origin: u32, extent: u32, point: u32, samples: u16, span: u32| {
+            let denom = 2 * u64::from(samples);
+            let coord = denom * u64::from(origin) + (2 * u64::from(point) + 1) * u64::from(extent);
+            (coord.min(denom * u64::from(span) - 1), denom)
+        };
+        let (vw, vh) = (u32::from(self.viewport.0), 2 * u32::from(self.viewport.1));
+        let (x, xd) = coordinate(u32::from(origin.0), u32::from(cells.0), point.0, size.0, vw);
+        let (y, yd) = coordinate(
+            2 * u32::from(origin.1),
+            2 * u32::from(cells.1),
+            point.1,
+            size.1,
+            vh,
+        );
+        let sx = (x * u64::from(self.base.width()) / (xd * u64::from(vw))) as i32;
+        let sy = (y * u64::from(self.base.height()) / (yd * u64::from(vh))) as i32;
+        let mut pixel = self.base.get(sx, sy).expect("bounded source coordinate");
+        let (lx, ly) = ((x / xd) as u16, (y / yd) as u16);
+        for (layer, source) in &self.layers {
+            if layer.clip_px.contains(lx, ly) {
+                let source_x = i32::from(lx) - layer.origin_px.0;
+                let source_y = i32::from(ly) - layer.origin_px.1;
+                if let Some(src) = source.get(source_x, source_y) {
+                    pixel = over_pixel(pixel, src);
+                }
+            }
+        }
+        pixel
+    }
 }
 
 /// Resolves layout, then composites RGBA planes over the actual opaque RGB underlay.

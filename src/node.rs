@@ -258,7 +258,8 @@ pub enum FitIntent {
 /// opaque image — continuous with the half-block pane, no per-cell inheritance, no added banding,
 /// and no black margin or letterbox. `None` (a hand-built node, or a body the driver never
 /// resolved) keeps the per-cell show-through fallback.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct StageBake {
     /// The stage's composed RGB raster for this frame, below semantic foreground and at
     /// half-block resolution (`width = viewport columns`, `height = 2 * viewport rows`).
@@ -268,6 +269,21 @@ pub struct StageBake {
     /// underlay footprint starts at `(x, 2 * y)` in underlay pixels and spans the whole reserved
     /// box (`cols` across, `2 * rows` down).
     pub origin_cells: (u16, u16),
+    /// Absolute clip recorded by the driver, or `None` for low-level manual attachment.
+    pub visible_cells: Option<Rect>,
+    pub(crate) native: Option<Arc<crate::stage::NativeBackdrop>>,
+}
+
+impl StageBake {
+    /// Attach a resolved half-block backdrop to a low-level body with a known cell origin.
+    pub fn new(underlay: Arc<crate::raster::RgbRaster>, origin_cells: (u16, u16)) -> Self {
+        Self {
+            underlay,
+            origin_cells,
+            visible_cells: None,
+            native: None,
+        }
+    }
 }
 
 #[derive(Debug, Clone)]

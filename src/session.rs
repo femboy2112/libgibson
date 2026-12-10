@@ -695,6 +695,19 @@ impl TerminalSession {
         self.graphics.last_placement()
     }
 
+    /// Placement of a keyed image in the most recent adaptation, if the pixel route placed it.
+    pub fn image_placement(
+        &self,
+        key: crate::ImageKey,
+    ) -> Option<crate::graphics::adapter::PlacedImage> {
+        self.graphics.placement(key)
+    }
+
+    /// Route of a keyed image in the most recent adaptation, including cell fallback reasons.
+    pub fn image_route(&self, key: crate::ImageKey) -> Option<crate::graphics::adapter::BoxRoute> {
+        self.graphics.image_route(key)
+    }
+
     /// Convenience: override color depth while keeping other capabilities.
     pub fn set_color_depth(&mut self, depth: ColorDepth) {
         self.capabilities.color_depth = depth;

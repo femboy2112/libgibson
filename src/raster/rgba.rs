@@ -165,6 +165,23 @@ fn div255(v: u32) -> u8 {
     ((v + 127) / 255) as u8
 }
 
+/// Blend exactly one straight-alpha source pixel over an opaque destination.
+pub(crate) fn over_pixel(dst: Rgb, [r, g, b, a]: Rgba) -> Rgb {
+    match a {
+        0 => dst,
+        255 => (r, g, b),
+        a => {
+            let a = u32::from(a);
+            let na = 255 - a;
+            (
+                div255(u32::from(r) * a + u32::from(dst.0) * na),
+                div255(u32::from(g) * a + u32::from(dst.1) * na),
+                div255(u32::from(b) * a + u32::from(dst.2) * na),
+            )
+        }
+    }
+}
+
 /// Composites `src` over `dst` with its top-left at `(x, y)` (either may be
 /// negative or past the edge; only the overlap is touched):
 /// `out = round((src·a + dst·(255 − a)) / 255)` per channel, exact in integers.
@@ -187,20 +204,8 @@ pub fn composite_over(dst: &mut RgbRaster, src: &RgbaRaster, x: i32, y: i32) {
         let sy = (dy - y) as usize;
         for dx in x0..x1 {
             let sx = (dx - x) as usize;
-            let [r, g, b, a] = src.pixels[sy * swu + sx];
             let d = &mut out[dy as usize * dwu + dx as usize];
-            match a {
-                0 => {}
-                255 => *d = (r, g, b),
-                a => {
-                    let (a, na) = (u32::from(a), 255 - u32::from(a));
-                    *d = (
-                        div255(u32::from(r) * a + u32::from(d.0) * na),
-                        div255(u32::from(g) * a + u32::from(d.1) * na),
-                        div255(u32::from(b) * a + u32::from(d.2) * na),
-                    );
-                }
-            }
+            *d = over_pixel(*d, src.pixels[sy * swu + sx]);
         }
     }
 }
@@ -266,35 +271,40 @@ pub(crate) fn downscale_area_by(
     }
     let xs = spans(sw, tw);
     let ys = spans(sh, th);
-    // Horizontal pass: per (output x, source row) sums of [a·r, a·g, a·b, a],
-    // weighted (total weight sw).
-    let mut rows = vec![[0u64; 4]; (tw * sh) as usize];
-    for sy in 0..sh as usize {
-        let base = sy * sw as usize;
-        for (ox, span) in xs.iter().enumerate() {
-            let acc = &mut rows[sy * tw as usize + ox];
-            for &(sx, w) in span {
-                let [r, g, b, a] = px(base + sx);
-                let a = u64::from(a);
-                acc[0] += w * a * u64::from(r);
-                acc[1] += w * a * u64::from(g);
-                acc[2] += w * a * u64::from(b);
-                acc[3] += w * a;
-            }
-        }
-    }
-    // Vertical pass (total weight sh), then un-premultiply with one rounding.
+    // The output rows' source spans are ordered and overlap only at a shared boundary
+    // source row. Reuse that row across outputs. This keeps just two scanlines of weighted
+    // sums live instead of holding a potentially enormous width × source-height buffer.
+    let mut cached_y = None;
+    let mut row = vec![[0u64; 4]; tw as usize];
+    let mut sums = vec![[0u64; 4]; tw as usize];
     let area = sw * sh;
     let mut out = RgbaRaster::new(width, height);
     for (oy, span) in ys.iter().enumerate() {
-        for ox in 0..tw as usize {
-            let mut acc = [0u64; 4];
-            for &(sy, w) in span {
-                let row = rows[sy * tw as usize + ox];
-                for c in 0..4 {
-                    acc[c] += w * row[c];
+        sums.fill([0; 4]);
+        for &(sy, wy) in span {
+            if cached_y != Some(sy) {
+                let base = sy * sw as usize;
+                for (channels, span_x) in row.iter_mut().zip(&xs) {
+                    *channels = [0; 4];
+                    for &(sx, wx) in span_x {
+                        let [r, g, b, a] = px(base + sx);
+                        let weight = wx * u64::from(a);
+                        channels[0] += weight * u64::from(r);
+                        channels[1] += weight * u64::from(g);
+                        channels[2] += weight * u64::from(b);
+                        channels[3] += weight;
+                    }
+                }
+                cached_y = Some(sy);
+            }
+            for (sum, sample) in sums.iter_mut().zip(&row) {
+                for (channel, value) in sum.iter_mut().zip(sample) {
+                    *channel += wy * value;
                 }
             }
+        }
+        // Un-premultiply and round only after both passes.
+        for (ox, acc) in sums.iter().enumerate() {
             let alpha_sum = acc[3];
             out.pixels[oy * tw as usize + ox] = if alpha_sum == 0 {
                 [0, 0, 0, 0]

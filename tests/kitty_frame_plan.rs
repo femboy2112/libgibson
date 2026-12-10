@@ -171,6 +171,33 @@ fn one_box_frame(
     (placed, plan.end_frame())
 }
 
+#[test]
+fn abandoned_upload_retry_spends_the_same_budget_as_a_fresh_upload() {
+    let mut cache = ImageCache::new();
+    let mut plan = KittyFramePlan::with_budget(2048);
+    let old = avatar(0);
+    let fresh = avatar(1);
+    let (_placement, abandoned) = one_box_frame(&mut plan, &mut cache, &old, 2, 2);
+    assert!(abandoned.starts_with(b"\x1b_Ga=t"));
+
+    plan.begin_frame();
+    expect_pixels(plan.place(&mut cache, &fresh, 2, 2));
+    assert_eq!(
+        plan.place(&mut cache, &old, 2, 2),
+        BoxPlacement::Fallback(BoxFallback::FrameBudget),
+        "the cache entry needs a real retransmit after the abandoned write",
+    );
+    let _ = plan.end_frame();
+    plan.commit();
+
+    let (placement, wire) = one_box_frame(&mut plan, &mut cache, &old, 2, 2);
+    expect_pixels(placement);
+    assert!(
+        wire.starts_with(b"\x1b_Ga=t"),
+        "the retry still happens when it can fit"
+    );
+}
+
 // ---------------------------------------------------------------------------------------------
 // Guards: pass against the stub and must keep passing
 // ---------------------------------------------------------------------------------------------

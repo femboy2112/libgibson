@@ -14,13 +14,14 @@
 
 use super::frame::{BoxFallback, BoxPlacement, KittyFramePlan};
 use super::kitty::{
-    pixel_route, placeholder_cells, CacheLimits, FallbackReason, ImageCache, PixelRoute,
-    ResidentImage, MAX_PLACEHOLDER_DIM,
+    content_hash, pixel_route, placeholder_cells, CacheLimits, FallbackReason, ImageCache,
+    PixelRoute, ResidentImage, MAX_PLACEHOLDER_DIM,
 };
 use super::metrics::PhysicalMetrics;
 use crate::capability::{Capability, ColorDepth};
 use crate::node::{FitIntent, ImageKey, Node, StageBake};
 use crate::raster::{composite_over, downscale_area, RgbRaster, RgbaRaster, MAX_RASTER_DIMENSION};
+use crate::Rect;
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
@@ -36,6 +37,15 @@ pub enum BoxRoute {
     /// The route was pixels but the frame plan refused this box (residency / size / empty),
     /// so it keeps the cell encoder.
     PlanFallback(BoxFallback),
+}
+
+/// How this frame obtained its upload payload. Neither outcome certifies physical display.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UploadDisposition {
+    /// An upload is queued in the current frame transaction.
+    Queued,
+    /// The plan already holds the payload, from an earlier frame or box.
+    Reused,
 }
 
 /// The per-frame report: one entry per pixel-image box, in tree order.
@@ -65,6 +75,8 @@ pub struct FrameTelemetry {
     pub bytes_hashed: usize,
     /// Image uploads queued during adaptation. A successful terminal write is a separate event.
     pub uploads: usize,
+    /// Base64 payload bytes queued in this frame, excluding APC framing.
+    pub upload_payload_bytes: usize,
 }
 
 /// Readback for one keyed body placed as pixels this frame (kitty living-stage seam,
@@ -74,9 +86,8 @@ pub struct FrameTelemetry {
 /// rectangle the terminal samples it down to.
 ///
 /// Only keyed bodies (placed via [`pixel_image_keyed`](crate::ui::element::pixel_image_keyed))
-/// produce a record; a keyless, cell-space pixel box does not. All sizes are what the adapter
-/// planned for the frame — `uploaded_px` is the master as uploaded once and reused across
-/// resizes; `sampled_px` is `cell_box` times the measured pixels-per-cell.
+/// produce a record; a keyless, cell-space pixel box does not. All sizes describe the frame
+/// plan. A Stage bake can be rebuilt when its backdrop, source or destination changes.
 #[derive(Debug, Clone, Copy, PartialEq)]
 #[non_exhaustive]
 pub struct PlacedImage {
@@ -84,21 +95,34 @@ pub struct PlacedImage {
     pub key: ImageKey,
     /// The resident image id the body resolved to this frame.
     pub id: u32,
-    /// The placeholder cell box chosen for the measured rectangle, `(cols, rows)` — aspect-fit
-    /// so `cols * cell_px.0 : rows * cell_px.1` matches the master's aspect ratio.
+    /// The placeholder cell box chosen for the measured rectangle, `(cols, rows)`.
+    /// A Stage bake fills it and carries the aspect-fit content inside it.
     pub cell_box: (u16, u16),
     /// The cell box the layout offered the body before the aspect fit, `(cols, rows)`.
     pub available_cells: (u16, u16),
-    /// The master raster's own pixel size, `(width, height)` — uploaded once and reused.
+    /// Absolute visible box from Stage layout, when the adapter received one.
+    pub visible_cells: Option<Rect>,
+    /// Payload raster size, `(width, height)`, including Stage backdrop where applicable.
     pub uploaded_px: (u32, u32),
-    /// The pixel rectangle the terminal samples the master down to, `(width, height)` =
+    /// Measured physical destination `(width, height)` =
     /// `cell_box` times the measured pixels-per-cell.
     pub sampled_px: (u32, u32),
-    /// The author's declared fit intent. Under the default terminal-side fit, `Cover` and
-    /// `PortraitCrop` realize as an aspect-preserving contain (whole body, no distortion); a true
-    /// crop needs the dormant libgibson-side resample path, not armed here. The declared intent
-    /// is recorded verbatim so a consumer can tell what was asked from what was realized.
+    /// Dimensions of the original source before sampling or compositing.
+    pub source_px: (u32, u32),
+    /// Unsalted fingerprint of the original RGBA content and dimensions. The registry uses
+    /// exact bytes in addition to hashes for residency; this is diagnostic, not provenance.
+    pub source_id: u64,
+    /// The author's declared fit intent.
     pub fit: FitIntent,
+    /// The delivered fit. Cover and PortraitCrop currently realize as Contain.
+    pub realized_fit: FitIntent,
+    /// Fit allocation in the payload raster, before the terminal places its cell grid.
+    /// The source's own transparent pixels are included.
+    pub content_px: Rect,
+    /// The payload was reduced to respect the per-upload byte or axis limit.
+    pub budget_limited: bool,
+    /// Transaction-level upload disposition for this placement.
+    pub upload: UploadDisposition,
 }
 
 /// The terminal's graphics adapter: a standalone owner of the kitty frame plan and image
@@ -118,43 +142,42 @@ pub struct TerminalGraphicsAdapter {
     /// This frame's keyed-body placements, by key — the inspectable READBACK, cleared and
     /// rebuilt on every [`adapt`](Self::adapt).
     placements: BTreeMap<ImageKey, PlacedImage>,
+    routes: BTreeMap<ImageKey, BoxRoute>,
     /// The key of the most recently placed keyed body in the last [`adapt`](Self::adapt), for
     /// [`last_placement`](Self::last_placement).
     last_placement: Option<ImageKey>,
     telemetry: Option<FrameTelemetry>,
-    stage_bakes: BTreeMap<u32, ResidentStageBake>,
+    native_samples: BTreeMap<u32, ResidentNativeSample>,
 }
 
-struct StageBakeInput<'a> {
+struct NativeSampleInput<'a> {
     master: &'a Arc<RgbaRaster>,
-    stage: &'a StageBake,
-    metrics: PhysicalMetrics,
+    stage: Option<&'a StageBake>,
     cells: (u16, u16),
-    fit: FitIntent,
+    size: (u16, u16),
 }
 
-/// An immutable, exact bake input and the cache generation that holds its result. Keeping
+/// An immutable, exact sample input and the cache generation that holds its result. Keeping
 /// source references allows byte equality even if the Stage rebuilt its underlay Arc.
 #[derive(Debug)]
-struct ResidentStageBake {
+struct ResidentNativeSample {
     master: Arc<RgbaRaster>,
-    stage: StageBake,
-    cell_px: (u16, u16),
-    cells: (u16, u16),
-    fit: FitIntent,
+    stage: Option<StageBake>,
+    sample_size: (u16, u16),
+    footprint_cells: (u16, u16),
     image: ResidentImage,
-    uploaded_px: (u32, u32),
+    source_id: u64,
 }
 
-impl ResidentStageBake {
-    fn matches(&self, input: &StageBakeInput<'_>) -> bool {
-        self.cell_px == input.metrics.cell_px
-            && self.cells == input.cells
-            && self.fit == input.fit
-            && self.stage.origin_cells == input.stage.origin_cells
+impl ResidentNativeSample {
+    fn matches(&self, input: &NativeSampleInput<'_>) -> bool {
+        self.sample_size == input.size
             && (Arc::ptr_eq(&self.master, input.master) || self.master == *input.master)
-            && (Arc::ptr_eq(&self.stage.underlay, &input.stage.underlay)
-                || self.stage.underlay == input.stage.underlay)
+            && match (&self.stage, input.stage) {
+                (None, None) => true,
+                (Some(a), Some(b)) => self.footprint_cells == input.cells && a == b,
+                _ => false,
+            }
     }
 }
 
@@ -183,9 +206,10 @@ impl TerminalGraphicsAdapter {
             plan: KittyFramePlan::with_budget(limits.max_frame_bytes),
             metrics: None,
             placements: BTreeMap::new(),
+            routes: BTreeMap::new(),
             last_placement: None,
             telemetry: None,
-            stage_bakes: BTreeMap::new(),
+            native_samples: BTreeMap::new(),
         }
     }
 
@@ -220,6 +244,7 @@ impl TerminalGraphicsAdapter {
         let mut report = RouteReport::default();
         // The keyed-body readback reflects the latest frame only.
         self.placements.clear();
+        self.routes.clear();
         self.last_placement = None;
         if let Some(telemetry) = &mut self.telemetry {
             *telemetry = FrameTelemetry::default();
@@ -239,9 +264,10 @@ impl TerminalGraphicsAdapter {
             plan,
             metrics,
             placements,
+            routes,
             last_placement,
             telemetry,
-            stage_bakes,
+            native_samples,
             limits,
         } = self;
         adapt_tree(
@@ -252,17 +278,19 @@ impl TerminalGraphicsAdapter {
             cache,
             plan,
             placements,
+            routes,
             last_placement,
             &mut report,
             telemetry,
-            stage_bakes,
+            native_samples,
             limits.max_upload_bytes,
         );
-        stage_bakes.retain(|&id, bake| cache.resident(id) == Some(bake.image));
+        native_samples.retain(|&id, sample| cache.resident(id) == Some(sample.image));
         if let Some(telemetry) = telemetry {
-            telemetry.bytes_hashed = cache.take_hash_bytes();
+            telemetry.bytes_hashed += cache.take_hash_bytes();
             if matches!(route, PixelRoute::Pixels) {
                 telemetry.uploads = plan.queued_uploads();
+                telemetry.upload_payload_bytes = plan.upload_payload_bytes();
             }
         }
         report
@@ -288,7 +316,10 @@ impl TerminalGraphicsAdapter {
         self.plan.reset();
         self.cache = ImageCache::with_limits(self.limits);
         self.cache.set_hash_telemetry(self.telemetry.is_some());
-        self.stage_bakes.clear();
+        self.native_samples.clear();
+        self.placements.clear();
+        self.routes.clear();
+        self.last_placement = None;
     }
 
     /// Free-delete bytes for every image id this adapter ever transmitted, for teardown
@@ -329,6 +360,11 @@ impl TerminalGraphicsAdapter {
     pub fn placement(&self, key: ImageKey) -> Option<PlacedImage> {
         self.placements.get(&key).copied()
     }
+
+    /// The most recent adaptation's decision for a keyed source, including cell fallbacks.
+    pub fn image_route(&self, key: ImageKey) -> Option<BoxRoute> {
+        self.routes.get(&key).copied()
+    }
 }
 
 /// Whether `node` or any descendant carries a pixel-image source.
@@ -355,10 +391,11 @@ fn adapt_tree(
     cache: &mut ImageCache,
     plan: &mut KittyFramePlan,
     placements: &mut BTreeMap<ImageKey, PlacedImage>,
+    routes: &mut BTreeMap<ImageKey, BoxRoute>,
     last_placement: &mut Option<ImageKey>,
     report: &mut RouteReport,
     telemetry: &mut Option<FrameTelemetry>,
-    stage_bakes: &mut BTreeMap<u32, ResidentStageBake>,
+    native_samples: &mut BTreeMap<u32, ResidentNativeSample>,
     max_upload_bytes: usize,
 ) {
     // Extract everything needed from the (never-removed) `pixel_source` as owned values up front;
@@ -384,15 +421,15 @@ fn adapt_tree(
         {
             Some(bake) => {
                 let size = (u32::from(cols), 2 * u32::from(rows));
-                let composed = compose_passthrough(&raster, bake, size, (cols, rows));
+                let composed = compose_passthrough(&raster, bake, size, (cols, rows), false);
                 vec![Node::raster(composed.to_surface())]
             }
             None => fallback,
         };
-        match route {
+        let disposition = match route {
             PixelRoute::Fallback(reason) => {
                 node.children = fallback_cells();
-                report.boxes.push(BoxRoute::RouteFallback(reason));
+                BoxRoute::RouteFallback(reason)
             }
             PixelRoute::Pixels => {
                 // Decide the placeholder box for this pixel box before touching the plan:
@@ -416,9 +453,7 @@ fn adapt_tree(
                     // A keyed body with no usable metric: keep the truthful cell fallback.
                     None => {
                         node.children = fallback_cells();
-                        report
-                            .boxes
-                            .push(BoxRoute::PlanFallback(BoxFallback::NoMetrics));
+                        BoxRoute::PlanFallback(BoxFallback::NoMetrics)
                     }
                     Some((place_cols, place_rows, sampled)) => {
                         // Route C (seam #146 default passthrough): when the driver resolved a
@@ -431,26 +466,44 @@ fn adapt_tree(
                         // black margin and no sub-cell letterbox. Without a resolved bake (a
                         // hand-built node, a keyless/non-stage body) or without metrics, the body
                         // keeps the per-cell show-through fallback below.
-                        let (placement, baked_px) = match (&stage_bake, metrics) {
-                            (Some(stage), Some(m)) if show_through && !m.is_degenerate() => {
-                                let input = StageBakeInput {
-                                    master: &raster,
-                                    stage,
-                                    metrics: m,
-                                    cells: (cols, rows),
-                                    fit,
-                                };
-                                let (placement, uploaded_px) = place_stage_bake(
-                                    input,
-                                    plan,
-                                    cache,
-                                    stage_bakes,
-                                    telemetry,
-                                    max_upload_bytes,
-                                );
-                                (placement, Some(uploaded_px))
+                        let source_px = (u32::from(raster.width()), u32::from(raster.height()));
+                        let size = metrics.filter(|m| show_through && !m.is_degenerate());
+                        let stage = stage_bake.as_ref().zip(size);
+                        let (stage, place, desired_px) = match stage {
+                            Some((stage, metrics)) => {
+                                (Some(stage), (cols, rows), bake_size(metrics, cols, rows))
                             }
-                            _ => (plan.place(cache, &raster, place_cols, place_rows), None),
+                            None => (None, (place_cols, place_rows), source_px),
+                        };
+                        let bounded = bounded_size(desired_px, max_upload_bytes);
+                        let (placement, source_id) = if cols == 0 || rows == 0 {
+                            (plan.fall_back(BoxFallback::EmptyBox), None)
+                        } else if stage.is_some()
+                            || key.is_some() && raw_bytes(source_px) > max_upload_bytes as u64
+                        {
+                            match bounded.filter(|_| {
+                                place.0 <= MAX_PLACEHOLDER_DIM && place.1 <= MAX_PLACEHOLDER_DIM
+                            }) {
+                                Some(size) => {
+                                    let (placed, source_id) = place_native_sample(
+                                        NativeSampleInput {
+                                            master: &raster,
+                                            stage,
+                                            cells: place,
+                                            size,
+                                        },
+                                        plan,
+                                        cache,
+                                        native_samples,
+                                        telemetry,
+                                        max_upload_bytes,
+                                    );
+                                    (placed, source_id)
+                                }
+                                None => (plan.fall_back(BoxFallback::Refused), None),
+                            }
+                        } else {
+                            (plan.place(cache, &raster, place.0, place.1), None)
                         };
                         match placement {
                             BoxPlacement::Pixels { id, cells } => {
@@ -462,51 +515,68 @@ fn adapt_tree(
                                 // own shimmer and the body composites its straight alpha over
                                 // whatever the stage painted under each cell. A plain pixel body
                                 // (no show-through) is byte-identical to the pre-seam path.
-                                let surface = if show_through && baked_px.is_none() {
+                                let surface = if show_through && stage.is_none() {
                                     placeholder_cells(id, place_cols, place_rows, true)
                                 } else {
                                     cells
                                 };
                                 node.children = vec![Node::raster(surface)];
-                                // Readback only for a keyed body (`sampled` is `Some`); a keyless
-                                // box carries none. It stays honest to what was actually placed: a
-                                // full-box bake reports the full `cols × rows` grid and its own
-                                // uploaded pixels (which the terminal samples 1:1 onto that grid);
-                                // an un-baked body reports its fitted block and the master it sent.
-                                if let (Some(key), Some(sampled_px)) = (key, sampled) {
-                                    let (cell_box, uploaded_px, sampled_px) = match baked_px {
-                                        Some(px) => ((cols, rows), px, px),
-                                        None => (
-                                            (place_cols, place_rows),
-                                            (raster.width() as u32, raster.height() as u32),
-                                            sampled_px,
-                                        ),
+                                if let (Some(key), Some(sampled_px), Some(size)) =
+                                    (key, sampled, bounded)
+                                {
+                                    let uploaded_px = (u32::from(size.0), u32::from(size.1));
+                                    let sampled_px = if stage.is_some() {
+                                        desired_px
+                                    } else {
+                                        sampled_px
+                                    };
+                                    let content_px = if stage.is_some() {
+                                        contain_rect(&raster, size)
+                                    } else {
+                                        Rect::new(0, 0, size.0, size.1)
                                     };
                                     placements.insert(
                                         key,
                                         PlacedImage {
                                             key,
                                             id,
-                                            cell_box,
+                                            cell_box: place,
                                             available_cells: (cols, rows),
+                                            visible_cells: stage.and_then(|s| s.visible_cells),
                                             uploaded_px,
                                             sampled_px,
+                                            source_px,
+                                            source_id: source_id.unwrap_or_else(|| {
+                                                source_fingerprint(&raster, telemetry)
+                                            }),
                                             fit,
+                                            realized_fit: FitIntent::Contain,
+                                            content_px,
+                                            budget_limited: uploaded_px != desired_px,
+                                            upload: if plan.is_upload_queued(id) {
+                                                UploadDisposition::Queued
+                                            } else {
+                                                UploadDisposition::Reused
+                                            },
                                         },
                                     );
                                     *last_placement = Some(key);
                                 }
-                                report.boxes.push(BoxRoute::Pixels { id });
+                                BoxRoute::Pixels { id }
                             }
                             BoxPlacement::Fallback(why) => {
                                 node.children = fallback_cells();
-                                report.boxes.push(BoxRoute::PlanFallback(why));
+                                BoxRoute::PlanFallback(why)
                             }
                         }
                     }
                 }
             }
+        };
+        if let Some(key) = key {
+            routes.insert(key, disposition);
         }
+        report.boxes.push(disposition);
     }
     for child in &mut node.children {
         adapt_tree(
@@ -517,77 +587,119 @@ fn adapt_tree(
             cache,
             plan,
             placements,
+            routes,
             last_placement,
             report,
             telemetry,
-            stage_bakes,
+            native_samples,
             max_upload_bytes,
         );
     }
 }
 
-fn place_stage_bake(
-    input: StageBakeInput<'_>,
+fn place_native_sample(
+    input: NativeSampleInput<'_>,
     plan: &mut KittyFramePlan,
     cache: &mut ImageCache,
-    stage_bakes: &mut BTreeMap<u32, ResidentStageBake>,
+    native_samples: &mut BTreeMap<u32, ResidentNativeSample>,
     telemetry: &mut Option<FrameTelemetry>,
     max_upload_bytes: usize,
-) -> (BoxPlacement, (u32, u32)) {
+) -> (BoxPlacement, Option<u64>) {
     let (cols, rows) = input.cells;
-    let (width, height) = bake_size(input.metrics, cols, rows);
-    let max_axis = u32::from(MAX_RASTER_DIMENSION);
-    if cols > MAX_PLACEHOLDER_DIM
-        || rows > MAX_PLACEHOLDER_DIM
-        || width > max_axis
-        || height > max_axis
-        || u64::from(width) * u64::from(height) * 4 > max_upload_bytes as u64
-    {
-        return (plan.fall_back(BoxFallback::Refused), (0, 0));
-    }
     // A dropped write, recycled wire id or missing entry must use the ordinary upload path.
-    for bake in stage_bakes.values() {
-        if bake.matches(&input) {
-            if let Some(placement) = plan.place_resident(cache, bake.image, cols, rows) {
-                return (placement, bake.uploaded_px);
+    for sample in native_samples.values() {
+        if sample.matches(&input) {
+            if let Some(placement) = plan.place_resident(cache, sample.image, cols, rows) {
+                return (placement, Some(sample.source_id));
             }
         }
     }
 
-    if let Some(telemetry) = telemetry {
-        telemetry.bake_calls += 1;
-    }
-    let raster = bake_passthrough(
-        input.master,
-        input.stage,
-        input.metrics,
-        cols,
-        rows,
-        input.fit,
-    );
-    let uploaded_px = (u32::from(raster.width()), u32::from(raster.height()));
+    let size = (u32::from(input.size.0), u32::from(input.size.1));
+    let raster = match input.stage {
+        Some(stage) => {
+            if let Some(telemetry) = telemetry {
+                telemetry.bake_calls += 1;
+            }
+            RgbaRaster::from_rgb(&compose_passthrough(
+                input.master,
+                stage,
+                size,
+                input.cells,
+                true,
+            ))
+        }
+        None => downscale_area(input.master, input.size.0, input.size.1),
+    };
     let placement = plan.place(cache, &raster, cols, rows);
     if let BoxPlacement::Pixels { id, .. } = &placement {
-        let input_bytes = input.master.pixels().len() * 4 + input.stage.underlay.pixels().len() * 3;
-        // Bound retained source memory as well as memo count (one per cache image).
+        let source_id = source_fingerprint(input.master, telemetry);
+        let input_bytes = input.master.pixels().len() * 4
+            + input.stage.map_or(0, |stage| {
+                stage.underlay.pixels().len() * 3
+                    + stage
+                        .native
+                        .as_ref()
+                        .map_or(0, |native| native.retained_bytes())
+            });
+        // Bound retained source bytes separately from the already bounded upload cache.
+        // A source larger than the memo budget remains eligible for a bounded upload.
         if input_bytes <= max_upload_bytes {
             if let Some(image) = cache.resident(*id) {
-                stage_bakes.insert(
+                native_samples.insert(
                     *id,
-                    ResidentStageBake {
+                    ResidentNativeSample {
                         master: Arc::clone(input.master),
-                        stage: input.stage.clone(),
-                        cell_px: input.metrics.cell_px,
-                        cells: input.cells,
-                        fit: input.fit,
+                        stage: input.stage.cloned(),
+                        sample_size: input.size,
+                        footprint_cells: input.cells,
                         image,
-                        uploaded_px,
+                        source_id,
                     },
                 );
             }
         }
+        return (placement, Some(source_id));
     }
-    (placement, uploaded_px)
+    (placement, None)
+}
+
+fn raw_bytes((w, h): (u32, u32)) -> u64 {
+    (u64::from(w) * u64::from(h)).saturating_mul(4)
+}
+
+fn source_fingerprint(raster: &RgbaRaster, telemetry: &mut Option<FrameTelemetry>) -> u64 {
+    if let Some(telemetry) = telemetry {
+        telemetry.bytes_hashed += 4 + raster.pixels().len() * 4;
+    }
+    content_hash(raster)
+}
+
+/// Largest uniformly scaled raster that meets both the byte and axis limits. Searching the
+/// major axis preserves the aspect to one pixel of quantization, even for a one-pixel strip.
+fn bounded_size((w, h): (u32, u32), max_bytes: usize) -> Option<(u16, u16)> {
+    if w == 0 || h == 0 || max_bytes < 4 {
+        return None;
+    }
+    let major = u64::from(w.max(h));
+    let scaled = |n: u64| {
+        (
+            (u64::from(w) * n / major).max(1) as u32,
+            (u64::from(h) * n / major).max(1) as u32,
+        )
+    };
+    let mut low = 1;
+    let mut high = major.min(u64::from(MAX_RASTER_DIMENSION));
+    while low < high {
+        let mid = (low + high).div_ceil(2);
+        if raw_bytes(scaled(mid)) <= max_bytes as u64 {
+            low = mid;
+        } else {
+            high = mid - 1;
+        }
+    }
+    let (width, height) = scaled(low);
+    Some((width as u16, height as u16))
 }
 
 /// Chooses the placeholder cell box for a keyed body fitted into the measured rectangle, and the
@@ -666,6 +778,7 @@ fn round_div(numerator: u64, divisor: u64) -> u64 {
 ///
 /// `origin` is the body's resolved absolute top-left in cells (from the driver's own layout), so
 /// the sampled phase matches where the terminal finally paints the cells; the seam does not step.
+#[cfg(test)]
 fn bake_passthrough(
     master: &RgbaRaster,
     bake: &StageBake,
@@ -678,7 +791,7 @@ fn bake_passthrough(
     if box_w == 0 || box_h == 0 {
         return master.clone();
     }
-    let composed = compose_passthrough(master, bake, (box_w, box_h), (cols, rows));
+    let composed = compose_passthrough(master, bake, (box_w, box_h), (cols, rows), true);
     RgbaRaster::from_rgb(&composed)
 }
 
@@ -696,6 +809,7 @@ fn compose_passthrough(
     bake: &StageBake,
     size: (u32, u32),
     cells: (u16, u16),
+    native: bool,
 ) -> RgbRaster {
     let (cols, rows) = cells;
     let cap = u32::from(MAX_RASTER_DIMENSION);
@@ -724,7 +838,15 @@ fn compose_passthrough(
             let fx =
                 (u64::from(x) * u64::from(fw) / u64::from(box_w)).min(u64::from(fw - 1)) as i32;
             let sx = (ox + fx).clamp(0, (uw - 1).max(0));
-            if let Some(rgb) = underlay.get(sx, sy) {
+            if let Some(native) = bake.native.as_ref().filter(|_| native) {
+                let rgb = native.sample(
+                    bake.origin_cells,
+                    cells,
+                    (x, y),
+                    (box_w as u16, box_h as u16),
+                );
+                bg.set(x as i32, y as i32, rgb);
+            } else if let Some(rgb) = underlay.get(sx, sy) {
                 bg.set(x as i32, y as i32, rgb);
             }
         }
@@ -734,17 +856,26 @@ fn compose_passthrough(
     // distortion; cross-multiply, no floats), resampled to that pixel rect and composited over the
     // shimmer at the box's top-left. Its transparent pixels leave the shimmer showing; its soft
     // edges blend over it. An empty master contributes nothing, leaving a pure-shimmer box.
-    let (mw, mh) = (u32::from(master.width()), u32::from(master.height()));
-    if mw != 0 && mh != 0 {
-        let (disp_w, disp_h) = if box_w * mh <= box_h * mw {
-            (box_w, (box_w * mh / mw).max(1))
-        } else {
-            ((box_h * mw / mh).max(1), box_h)
-        };
-        let figure = downscale_area(master, disp_w as u16, disp_h as u16);
-        composite_over(&mut bg, &figure, 0, 0);
+    let rect = contain_rect(master, (box_w as u16, box_h as u16));
+    if !rect.is_empty() {
+        let figure = downscale_area(master, rect.width, rect.height);
+        composite_over(&mut bg, &figure, i32::from(rect.x), i32::from(rect.y));
     }
     bg
+}
+
+fn contain_rect(master: &RgbaRaster, (w, h): (u16, u16)) -> Rect {
+    let (mw, mh) = (u32::from(master.width()), u32::from(master.height()));
+    if mw == 0 || mh == 0 || w == 0 || h == 0 {
+        return Rect::default();
+    }
+    let (w, h) = (u32::from(w), u32::from(h));
+    let (content_w, content_h) = if w * mh <= h * mw {
+        (w, (w * mh / mw).max(1))
+    } else {
+        ((h * mw / mh).max(1), h)
+    };
+    Rect::new(0, 0, content_w as u16, content_h as u16)
 }
 
 #[cfg(test)]
@@ -778,10 +909,7 @@ mod tests {
                 master.set(x, y, px);
             }
         }
-        let bake = StageBake {
-            underlay: Arc::new(underlay),
-            origin_cells: (1, 1),
-        };
+        let bake = StageBake::new(Arc::new(underlay), (1, 1));
         let out = bake_passthrough(&master, &bake, metrics, 2, 2, FitIntent::Contain);
         assert_eq!(
             (out.width(), out.height()),
@@ -833,10 +961,7 @@ mod tests {
                 master.set(x, y, px);
             }
         }
-        let bake = StageBake {
-            underlay: Arc::new(underlay),
-            origin_cells: (0, 0),
-        };
+        let bake = StageBake::new(Arc::new(underlay), (0, 0));
         let out = bake_passthrough(&master, &bake, metrics, 4, 2, FitIntent::Contain);
         assert_eq!((out.width(), out.height()), (40, 20), "full reserved box");
         // The figure's OWN transparent air shows the stage underlay, not black (fx = x/10,
@@ -875,10 +1000,7 @@ mod tests {
         assert_eq!(metrics.cell_px, (10, 10));
         let mut underlay = RgbRaster::new(1, 1);
         underlay.set(0, 0, (9, 9, 9));
-        let bake = StageBake {
-            underlay: Arc::new(underlay),
-            origin_cells: (0, 0),
-        };
+        let bake = StageBake::new(Arc::new(underlay), (0, 0));
         // Empty master → a pure-shimmer box, so every pixel is a (possibly clamped) underlay read.
         let empty = RgbaRaster::new(0, 0);
         let out = bake_passthrough(&empty, &bake, metrics, 2, 1, FitIntent::Contain);
@@ -901,10 +1023,7 @@ mod tests {
                 underlay.set(x, y, (x as u8 + 1, y as u8 + 1, 5));
             }
         }
-        let bake = StageBake {
-            underlay: Arc::new(underlay),
-            origin_cells: (0, 0),
-        };
+        let bake = StageBake::new(Arc::new(underlay), (0, 0));
         let empty = RgbaRaster::new(0, 0);
         let out = bake_passthrough(&empty, &bake, metrics, 2, 2, FitIntent::Contain);
         assert_eq!((out.width(), out.height()), (20, 40), "full reserved box");

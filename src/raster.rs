@@ -13,8 +13,8 @@ pub const MAX_RASTER_DIMENSION: u16 = 2048;
 mod cell_encode;
 mod rgba;
 pub use crate::glyph::CellEncoder;
-pub(crate) use rgba::downscale_area_by;
 pub use rgba::{composite_over, downscale_area, flatten, Rgba, RgbaRaster};
+pub(crate) use rgba::{downscale_area_by, over_pixel};
 
 /// Why a caller-supplied byte buffer could not be ingested as RGB pixels (#129).
 ///

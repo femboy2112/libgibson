@@ -212,7 +212,7 @@ fn fnv1a(mut h: u64, bytes: &[u8]) -> u64 {
 
 /// FNV-1a 64 over `(width, height, pixels)`: a fixed, dependency-free function, so ids agree
 /// across caches, processes and builds (std's hashers are randomized or unspecified).
-fn content_hash(raster: &RgbaRaster) -> u64 {
+pub(super) fn content_hash(raster: &RgbaRaster) -> u64 {
     let mut h = fnv1a(FNV_OFFSET, &raster.width().to_le_bytes());
     h = fnv1a(h, &raster.height().to_le_bytes());
     for px in raster.pixels() {
@@ -463,6 +463,14 @@ impl ImageCache {
     /// peeks before `ensure`, so a box deferred over budget leaves the cache untouched (the same
     /// discipline as [`would_evict`](Self::would_evict)).
     pub fn would_upload_payload_bytes(&self, raster: &RgbaRaster) -> usize {
+        self.upload_payload_bytes(raster, |_| false)
+    }
+
+    pub(super) fn upload_payload_bytes(
+        &self,
+        raster: &RgbaRaster,
+        needs_reupload: impl Fn(u32) -> bool,
+    ) -> usize {
         let bytes = usize::from(raster.width())
             .saturating_mul(usize::from(raster.height()))
             .saturating_mul(4);
@@ -472,8 +480,8 @@ impl ImageCache {
         let hash = self.keyed_hash(raster);
         if self
             .entries
-            .values()
-            .any(|e| e.hash == hash && e.raster == *raster)
+            .iter()
+            .any(|(&id, e)| e.hash == hash && e.raster == *raster && !needs_reupload(id))
         {
             return 0;
         }
