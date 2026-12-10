@@ -181,6 +181,19 @@ impl Context {
         self.session.last_placement()
     }
 
+    /// Pixel placement of a particular keyed body in the most recent frame plan.
+    pub fn image_placement(
+        &self,
+        key: crate::ImageKey,
+    ) -> Option<crate::graphics::adapter::PlacedImage> {
+        self.session.image_placement(key)
+    }
+
+    /// Last frame's route for a particular keyed body, including reasons for using cells.
+    pub fn image_route(&self, key: crate::ImageKey) -> Option<crate::graphics::adapter::BoxRoute> {
+        self.session.image_route(key)
+    }
+
     /// Selects how an inline live region is re-established after a terminal resize (#403).
     ///
     /// The default, [`InlineResizePolicy::PreserveAbove`](crate::InlineResizePolicy::PreserveAbove),
