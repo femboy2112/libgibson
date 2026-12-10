@@ -1,8 +1,8 @@
 //! #369: Blades colours from a consumer palette or skin.
 //!
-//! The default palette must stay byte-identical to the pre-#369 output. The
-//! golden hashes were recorded from `main` at 220e3e5, before `BladesStyle`
-//! existed, by painting the same frames through the same pipeline. The styled
+//! The default palette must preserve the visible cells and the compositor's
+//! flags from the pre-#369 output. Version 1 observations were replayed from
+//! 220e3e5 through the same fixture and compared cell by cell. The styled
 //! tests use a synthetic one-hue skin, so every colour Blades paints must carry
 //! that hue's signature (`g == b`), which the procedural palette never does.
 
@@ -68,17 +68,92 @@ fn paint(grammar: &mut dyn Grammar<Msg>, e: &UiEnvironment) -> gibson::Surface {
     surface
 }
 
-/// FNV-1a over the Debug form of every cell: stable across Rust releases,
-/// unlike `DefaultHasher`.
-fn fnv(surface: &gibson::Surface) -> u64 {
-    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
-    for cell in &surface.cells {
-        for b in format!("{cell:?}").bytes() {
-            h ^= u64::from(b);
-            h = h.wrapping_mul(0x0100_0000_01b3);
-        }
+/// Explicit V1 wire values, independent of the enum declaration and Debug output.
+fn put_color(color: Option<Color>, out: &mut Vec<u8>) {
+    match color {
+        None => out.push(0),
+        Some(Color::Reset) => out.push(1),
+        Some(Color::Black) => out.push(2),
+        Some(Color::Red) => out.push(3),
+        Some(Color::Green) => out.push(4),
+        Some(Color::Yellow) => out.push(5),
+        Some(Color::Blue) => out.push(6),
+        Some(Color::Magenta) => out.push(7),
+        Some(Color::Cyan) => out.push(8),
+        Some(Color::White) => out.push(9),
+        Some(Color::BrightBlack) => out.push(10),
+        Some(Color::BrightRed) => out.push(11),
+        Some(Color::BrightGreen) => out.push(12),
+        Some(Color::BrightYellow) => out.push(13),
+        Some(Color::BrightBlue) => out.push(14),
+        Some(Color::BrightMagenta) => out.push(15),
+        Some(Color::BrightCyan) => out.push(16),
+        Some(Color::BrightWhite) => out.push(17),
+        Some(Color::Ansi256(i)) => out.extend([18, i]),
+        Some(Color::Rgb(r, g, b)) => out.extend([19, r, g, b]),
     }
-    h
+}
+
+/// V1 cell observation. Width and height precede length-prefixed glyphs,
+/// color tags and style flags. Blit-only metadata is checked independently.
+fn visible_cells_v1(surface: &gibson::Surface) -> Vec<u8> {
+    let mut out = b"LG-VISIBLE-CELLS\x01".to_vec();
+    out.extend(surface.width.to_le_bytes());
+    out.extend(surface.height.to_le_bytes());
+    for cell in &surface.cells {
+        let glyph = cell.glyph.grapheme.as_bytes();
+        out.extend((glyph.len() as u64).to_le_bytes());
+        out.extend(glyph);
+        out.push(cell.glyph.display_width);
+        let style = cell.style;
+        put_color(style.fg, &mut out);
+        put_color(style.bg, &mut out);
+        out.extend([
+            u8::from(cell.is_continuation),
+            u8::from(style.bold),
+            u8::from(style.dim),
+            u8::from(style.italic),
+            u8::from(style.underline),
+            u8::from(style.reverse),
+        ]);
+    }
+    out
+}
+
+fn fnv(bytes: &[u8]) -> u64 {
+    bytes.iter().fold(0xcbf2_9ce4_8422_2325, |hash, &byte| {
+        (hash ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3)
+    })
+}
+
+fn visible_hash(surface: &gibson::Surface) -> u64 {
+    fnv(&visible_cells_v1(surface))
+}
+
+fn legacy_blit_flags_hash(surface: &gibson::Surface) -> u64 {
+    let flags: Vec<u8> = surface
+        .cells
+        .iter()
+        .flat_map(|cell| [u8::from(cell.transparent), u8::from(cell.style_only)])
+        .collect();
+    fnv(&flags)
+}
+
+fn assert_observation(surface: &gibson::Surface, case: usize, label: &str) {
+    assert_eq!(
+        visible_hash(surface),
+        VISIBLE_GOLDEN[case],
+        "{label}: visible cell projection"
+    );
+    assert_eq!(
+        legacy_blit_flags_hash(surface),
+        BLIT_GOLDEN[case],
+        "{label}: legacy compositing flags"
+    );
+    assert!(
+        surface.cells.iter().all(|cell| !cell.keep_bg),
+        "{label}: no unconsumed background inheritance"
+    );
 }
 
 const CASES: [(u16, u16, ColorDepth); 4] = [
@@ -88,32 +163,63 @@ const CASES: [(u16, u16, ColorDepth); 4] = [
     (80, 24, ColorDepth::Mono),
 ];
 
-const GOLDEN: [u64; 4] = [
-    0x7e18_b8b8_47cf_3e2b,
-    0x5a00_ac1c_8bf0_ac87,
-    0x21be_bd8b_fcb8_36de,
-    0xb875_edd6_3860_4ea6,
+const VISIBLE_GOLDEN: [u64; 4] = [
+    0xe5fb_7412_93d4_8ee1,
+    0x7b0f_25e2_f571_70cd,
+    0xe07f_fa8d_d85c_10e4,
+    0x7021_adcc_f5db_72aa,
+];
+
+const BLIT_GOLDEN: [u64; 4] = [
+    0x1679_c52c_d507_5125,
+    0xad18_06b0_1441_cf25,
+    0xad18_06b0_1441_cf25,
+    0xad18_06b0_1441_cf25,
 ];
 
 #[test]
 fn default_and_procedural_style_match_the_pre_369_frames() {
-    for ((w, h, d), want) in CASES.into_iter().zip(GOLDEN) {
+    for (case, (w, h, d)) in CASES.into_iter().enumerate() {
         let e = env(w, h, d);
-        assert_eq!(
-            fnv(&paint(&mut Blades::new(), &e)),
-            want,
-            "Blades::new {w}x{h} {d:?}"
-        );
-        assert_eq!(
-            fnv(&paint(
-                &mut Blades::with_style(BladesStyle::procedural()),
-                &e
-            )),
-            want,
-            "procedural style {w}x{h} {d:?}"
+        assert_observation(&paint(&mut Blades::new(), &e), case, "Blades::new");
+        assert_observation(
+            &paint(&mut Blades::with_style(BladesStyle::procedural()), &e),
+            case,
+            "procedural style",
         );
         assert_eq!(BladesStyle::default(), BladesStyle::procedural());
     }
+}
+
+#[test]
+fn golden_observation_detects_visible_change_and_checks_metadata_separately() {
+    let frame = paint(&mut Blades::new(), &env(80, 24, ColorDepth::TrueColor));
+    assert_observation(&frame, 1, "positive control");
+
+    let mut mutated = frame.clone();
+    let cell = mutated
+        .cells
+        .iter_mut()
+        .find(|cell| cell.style.bg.is_some())
+        .unwrap();
+    cell.style.bg = Some(if cell.style.bg == Some(Color::Red) {
+        Color::Green
+    } else {
+        Color::Red
+    });
+    assert_ne!(visible_hash(&frame), visible_hash(&mutated));
+    assert_eq!(
+        legacy_blit_flags_hash(&frame),
+        legacy_blit_flags_hash(&mutated)
+    );
+
+    let mut mutated = frame.clone();
+    mutated.cells[0].transparent = !mutated.cells[0].transparent;
+    assert_eq!(visible_hash(&frame), visible_hash(&mutated));
+    assert_ne!(
+        legacy_blit_flags_hash(&frame),
+        legacy_blit_flags_hash(&mutated)
+    );
 }
 
 /// A synthetic one-hue (red) skin: every colour has `g == b`.
@@ -193,15 +299,15 @@ fn a_skinned_stack_paints_only_in_the_skin_hue() {
 fn style_fields_reach_the_frame() {
     let e = env(120, 40, ColorDepth::TrueColor);
     let mut style = BladesStyle::from_skin(&red_skin(), ColorDepth::TrueColor);
-    let base = fnv(&paint(&mut Blades::with_style(style.clone()), &e));
+    let base = visible_hash(&paint(&mut Blades::with_style(style.clone()), &e));
     style.ink = (255, 255, 255);
-    let inked = fnv(&paint(&mut Blades::with_style(style.clone()), &e));
+    let inked = visible_hash(&paint(&mut Blades::with_style(style.clone()), &e));
     assert_ne!(base, inked, "ink changes the text colour");
     style.planes = vec![(10, 60, 60)];
-    let planed = fnv(&paint(&mut Blades::with_style(style.clone()), &e));
+    let planed = visible_hash(&paint(&mut Blades::with_style(style.clone()), &e));
     assert_ne!(inked, planed, "planes change the plane fill");
     style.planes.clear();
-    let procedural_planes = fnv(&paint(&mut Blades::with_style(style), &e));
+    let procedural_planes = visible_hash(&paint(&mut Blades::with_style(style), &e));
     assert_ne!(
         planed, procedural_planes,
         "empty planes fall back to procedural hues"
@@ -253,7 +359,7 @@ fn mono_ignores_the_style() {
         ("with_skin", Blades::with_skin(red_skin())),
         ("light style", Blades::with_style(light)),
     ] {
-        assert_eq!(fnv(&paint(&mut grammar, &e)), GOLDEN[3], "{name}");
+        assert_observation(&paint(&mut grammar, &e), 3, name);
     }
 }
 
