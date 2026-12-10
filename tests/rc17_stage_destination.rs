@@ -231,9 +231,11 @@ fn large_stage_sample_preserves_native_route_clip_geometry_and_fit_at_the_raw_ce
 }
 
 fn dense_frame(flip: bool, lower_offset: i32) -> StageFrame<()> {
-    let mut source = RgbRaster::new(48, 64);
-    for y in 0..64 {
-        for x in 0..48 {
+    // The existing UI lowering reserves native candidates at 20x6 cells and up.
+    // Give this sampling witness a valid 24x8 box and an exactly 8x16 density.
+    let mut source = RgbRaster::new(192, 128);
+    for y in 0..128 {
+        for x in 0..192 {
             let red = if (x % 2 == 0) == flip { 20 } else { 200 };
             source.set(x, y, (red, 60, 90));
         }
@@ -241,8 +243,8 @@ fn dense_frame(flip: bool, lower_offset: i32) -> StageFrame<()> {
     let mut layer = RgbaRaster::new(2, 2);
     layer.pixels_mut().fill([9, 211, 17, 255]);
     compose(
-        (6, 4),
-        (6, 4),
+        (24, 8),
+        (24, 8),
         &source,
         Arc::new(RgbaRaster::new(16, 16)),
         &[RasterPlane {
@@ -257,15 +259,21 @@ fn dense_frame(flip: bool, lower_offset: i32) -> StageFrame<()> {
 
 fn dense_payload(frame: &StageFrame<()>) -> Vec<u8> {
     let mut a = TerminalGraphicsAdapter::new();
-    a.set_physical_metrics(Some(metrics((6, 4), (8, 16))));
-    a.adapt(
+    a.set_physical_metrics(Some(metrics((24, 8), (8, 16))));
+    let route = a.adapt(
         &mut frame.to_node(),
         Capability::Supported,
         ColorDepth::TrueColor,
         false,
         |_| None,
     );
-    upload_bytes(&a.take_graphics())
+    assert!(
+        route.any_pixels(),
+        "dense witness takes the native route: {route:?}"
+    );
+    let rgba = upload_bytes(&a.take_graphics());
+    assert_eq!(rgba.len(), 192 * 128 * 4);
+    rgba
 }
 
 #[test]
@@ -285,7 +293,7 @@ fn source_detail_can_disagree_in_native_while_cells_agree_and_planes_still_move(
     let (a, b, moved) = (dense_payload(&a), dense_payload(&b), dense_payload(&moved));
     assert_eq!(&a[..4], &[200, 60, 90, 255]);
     assert_eq!(&b[..4], &[20, 60, 90, 255]);
-    let at = (16 * 48 + 8) * 4;
+    let at = (16 * 192 + 8) * 4;
     assert_eq!(
         &a[at..at + 4],
         &[9, 211, 17, 255],
