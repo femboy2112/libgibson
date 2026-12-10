@@ -230,13 +230,24 @@ fn large_stage_sample_preserves_native_route_clip_geometry_and_fit_at_the_raw_ce
     );
 }
 
-fn dense_frame(flip: bool, lower_offset: i32) -> StageFrame<()> {
+fn dense_frame(flip: bool, lower_offset: i32, pre_sampled: bool) -> StageFrame<()> {
     // The existing UI lowering reserves native candidates at 20x6 cells and up.
     // Give this sampling witness a valid 24x8 box and an exactly 8x16 density.
-    let mut source = RgbRaster::new(192, 128);
-    for y in 0..128 {
-        for x in 0..192 {
-            let red = if (x % 2 == 0) == flip { 20 } else { 200 };
+    let mut source = if pre_sampled {
+        RgbRaster::new(24, 16)
+    } else {
+        RgbRaster::new(192, 128)
+    };
+    for y in 0..i32::from(source.height()) {
+        for x in 0..i32::from(source.width()) {
+            // The old half-block branch averages eight source columns: (20 + 200)/2.
+            let red = if pre_sampled {
+                110
+            } else if (x % 2 == 0) == flip {
+                20
+            } else {
+                200
+            };
             source.set(x, y, (red, 60, 90));
         }
     }
@@ -278,9 +289,9 @@ fn dense_payload(frame: &StageFrame<()>) -> Vec<u8> {
 
 #[test]
 fn source_detail_can_disagree_in_native_while_cells_agree_and_planes_still_move() {
-    let a = dense_frame(false, 1);
-    let b = dense_frame(true, 1);
-    let moved = dense_frame(false, 2);
+    let a = dense_frame(false, 1, false);
+    let b = dense_frame(true, 1, false);
+    let moved = dense_frame(false, 2, false);
     assert_eq!(
         a.snapshot.pixels, b.snapshot.pixels,
         "legacy pre-sample would erase the fine pair"
@@ -304,4 +315,13 @@ fn source_detail_can_disagree_in_native_while_cells_agree_and_planes_still_move(
         &[200, 60, 90, 255],
         "lower plane moves with its resolved clip"
     );
+
+    // Negative control: the original cell-first pipeline uploads the same number of
+    // pixels as the native route but cannot distinguish this pair. The assertion above
+    // therefore measures retained information independent of the dimensions on the wire.
+    let pre_a = dense_payload(&dense_frame(false, 1, true));
+    let pre_b = dense_payload(&dense_frame(true, 1, true));
+    assert_eq!(pre_a.len(), a.len());
+    assert_eq!(pre_a, pre_b);
+    assert_eq!(&pre_a[..4], &[110, 60, 90, 255]);
 }

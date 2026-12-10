@@ -212,6 +212,21 @@ has a driver target-layout solve and Context's ordinary render-layout solve; the
 snapshot paint and Context paint are also separate. No caching/optimization or
 CPU budget is claimed. Arbitrary Node callbacks retain their existing contract.
 
+`PresentationDriver::resolve_frame_from_source` accepts an opaque RGB source
+mapped over the viewport. Its cell realization uses an area-filtered half-block
+sample. For a keyed native image with show-through, the backdrop instead comes
+from the original raster and the same clipped and ordered lower planes at the
+image's destination sampling density. This applies within the native box. Text,
+focus, and the rest of the cell scene retain their normal rendering routes.
+
+The adapter bounds a keyed native sample by the raster axis and per-upload
+raw-byte limits. `PlacedImage` exposes the original source size, the measured
+physical rectangle, the actual upload size and fitted content, the requested
+and realized fit, and whether this frame queued an upload. Cover and portrait
+crop currently realize as Contain. Frame budgets count base64 payload, with a
+first-upload exception to permit progress. A queued upload or resident cache
+entry describes the frame transaction. Physical display requires observation.
+
 `ResolvedFrameSnapshot` joins current RGB and final pre-capability cells, semantic
 key state, the same-frame keyed geometry, focus, existing paint-derived targets,
 graphical poses/clips/z/source dimensions, caller-declared omissions, due source
