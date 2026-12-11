@@ -69,5 +69,8 @@ fn legacy_tier_downscale_attenuates_fine_detail_but_preserves_coarse() {
 #[test]
 fn coarse_control_differs_at_source() {
     let (ca, cb, d) = coarse_pair();
-    assert!(d > 0 && !bytes_eq(&ca, &cb), "the coarse control must differ at source");
+    assert!(
+        d > 0 && !bytes_eq(&ca, &cb),
+        "the coarse control must differ at source"
+    );
 }

@@ -211,7 +211,10 @@ fn plain_blade_label_stays_opaque_through_the_standalone_raster_path() {
         let s = blade_path(&node, STAGE_A);
         let (bx, by) = find_glyph(&s, "B");
         let bg = s.get(bx, by).unwrap().style.bg;
-        assert!(bg.is_some(), "{depth:?}: a plain blade label paints an opaque cell");
+        assert!(
+            bg.is_some(),
+            "{depth:?}: a plain blade label paints an opaque cell"
+        );
         assert_ne!(
             bg,
             Some(STAGE_A),
@@ -385,8 +388,14 @@ fn element_over_backdrop_does_not_reach_interior_text_in_the_main_compositor() {
 #[test]
 fn element_over_backdrop_text_rides_the_stage_through_the_main_compositor() {
     for depth in ADAPTERS {
-        let a = main_path(lower(rail_skin(), depth, blade_body().over_backdrop_text()), STAGE_A);
-        let b = main_path(lower(rail_skin(), depth, blade_body().over_backdrop_text()), STAGE_B);
+        let a = main_path(
+            lower(rail_skin(), depth, blade_body().over_backdrop_text()),
+            STAGE_A,
+        );
+        let b = main_path(
+            lower(rail_skin(), depth, blade_body().over_backdrop_text()),
+            STAGE_B,
+        );
         let (gx, gy) = find_glyph(&a, "W"); // interior "WIDGET"
         let abg = a.get(gx, gy).unwrap().style.bg;
         let bbg = b.get(gx, gy).unwrap().style.bg;
