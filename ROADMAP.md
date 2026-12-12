@@ -3,6 +3,10 @@
 This document outlines completed work and the planned future milestones for LibGibson.
 
 
+## Optional research: state graph and trace instruments (R0)
+
+[State graph instruments RFC](docs/STATE_GRAPH_INSTRUMENTS_RFC.md) proposes consumer-independent graph editing, property inspection and trace visualization. Not a release gate, new API promise or implementation claim.
+
 ## Current release (updated 2026-11-26): v0.9.2 "clear SIGKILL 2"
 
 **v0.7.0 was released on 2026-11-13** (Release Contract §1, state 2):
