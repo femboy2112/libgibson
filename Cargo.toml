@@ -80,7 +80,7 @@ portable-pty = "0.9"
 vt100 = "0.18"
 # Differential oracle for figure's hand-written SHA-256 only (ruling #39). Dev-only, so it
 # never reaches consumers; exact pin because sha2 0.11.1+ needs rustc 1.88.
-sha2 = "=0.11.0"
+sha2 = "=0.11.3"
 
 [[example]]
 name = "figure_vis3d_kit"
