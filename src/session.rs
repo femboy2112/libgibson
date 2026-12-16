@@ -375,6 +375,7 @@ fn owner_thread() -> Option<ThreadId> {
 /// Observable state of the process-global terminal lease. Read-only diagnosis:
 /// you don't get to hand-set it, the session takes and releases it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum TerminalLease {
     /// No session currently owns the terminal.
     Available,

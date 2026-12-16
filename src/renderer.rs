@@ -13,6 +13,7 @@ use unicode_width::UnicodeWidthStr;
 
 /// Operating mode of the renderer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[non_exhaustive]
 pub enum RenderMode {
     /// Default inline mode: coexists with normal terminal scrollback history.
     #[default]
@@ -23,6 +24,7 @@ pub enum RenderMode {
 
 /// Which mechanism was used to insert history above the live region.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum InsertStrategy {
     /// Print the history rows and use `CSI L` (Insert Lines) at the region top,
     /// so the existing live framebuffer is not repainted at all.
@@ -47,6 +49,7 @@ impl InsertStrategy {
 /// [`AnchorState::Invalid`] and must be re-established before ordinary diff
 /// rendering resumes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum AnchorState {
     /// No trustworthy anchor; the next frame must fully re-establish the region.
     Invalid,

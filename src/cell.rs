@@ -495,6 +495,7 @@ impl From<String> for Span {
 
 /// Text alignment within a container.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[non_exhaustive]
 pub enum TextAlign {
     #[default]
     Left,

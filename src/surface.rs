@@ -79,6 +79,7 @@ impl Rect {
 
 /// Border styling variants.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[non_exhaustive]
 pub enum BorderType {
     #[default]
     Single,

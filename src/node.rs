@@ -4,6 +4,7 @@ use std::sync::Arc;
 
 /// Flex direction for layout containers.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[non_exhaustive]
 pub enum FlexDirection {
     #[default]
     Column,
@@ -12,6 +13,7 @@ pub enum FlexDirection {
 
 /// Alignment along the cross axis.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum AlignItems {
     Start,
     End,
@@ -21,6 +23,7 @@ pub enum AlignItems {
 
 /// Justification along the main axis.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum JustifyContent {
     Start,
     End,
@@ -32,6 +35,7 @@ pub enum JustifyContent {
 
 /// Layout dimension constraints.
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
+#[non_exhaustive]
 pub enum Dimension {
     #[default]
     Auto,
@@ -97,6 +101,7 @@ impl Default for LayoutStyle {
 
 /// How text wraps when exceeding container bounds.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[non_exhaustive]
 pub enum WrapMode {
     #[default]
     NoWrap,
