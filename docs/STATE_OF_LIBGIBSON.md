@@ -6,11 +6,12 @@ This is the canonical bird's-eye assessment, including the introductory-cinema c
 not a replacement for [DESIGN](../DESIGN.md). Historical evidence is catalogued
 in the [validation index](VALIDATION_INDEX.md).
 
-**Classification: ENGINEERING ALPHA, with a well-tested Linux rendering core
-and experimental Rust composition/graphics layers.** “Core” describes architectural
-responsibility and relative maturity; it does not promise a frozen Rust API or
-universal terminal compatibility. There is no basis yet for “release-candidate
-platform,” universal 60 FPS, or modern Rust/C feature parity.
+**Classification: 1.0 — CORE surface frozen, with a well-tested Linux rendering core
+and experimental Rust composition/graphics layers.** The CORE Rust API (RELEASE_CONTRACT
+§2) and the C ABI (v1) are frozen within 1.x; “core” also describes architectural
+responsibility and relative maturity. This is not a promise of universal terminal
+compatibility, universal 60 FPS, or modern Rust/C feature parity, and the experimental
+layers are not frozen.
 
 **v0.9.2 "clear SIGKILL 2" released (2026-11-27):**
 - tag `v0.9.2` → `dd1bac0` on `main`, with `bindings/go/v0.9.2` on the same commit;
@@ -1023,4 +1024,4 @@ changed automatically.
 | Long-session Story trace retention (#10) | IMPLEMENTED + TESTED | Megaround: measured ~40 B/tick, ~40 MiB at 1M ticks, linear/unbounded; `TraceRetention {All (default), Bounded(cap), Disabled}` + `drain_trace` + honest `is_complete()`/`dropped_steps()`. Round II: the *beat* log is bounded too (ping-pong leaked ~44 MiB of beats at 1M ticks), `dropped_beats()` added, `Bounded(usize::MAX)` overflow fixed; resource inventory documented (`docs/RESOURCE_OWNERSHIP.md`) — Facts/Scene are caller-owned domains, not engine leaks. Default `All` preserves prior behavior. **#10:** PR #19 is merged and shipped in v0.1.0; the tracking issue may stay open for further retention work. |
 | Crossterm #1126 input starvation (#15) | DIAGNOSED + SHAPE A FILED UPSTREAM (#1128), NOT MERGED / NOT SHIPPED | Megaround + PR #18: CORROBORATED across source, mio `EPOLLET`, runtime delivery counts and strace; the naive drain-to-WouldBlock fix is **proven to hang** on the blocking `VMIN=1` tty fd. Round II: the minimal Shape A fix is implemented and independently verified in an isolated crossterm 0.29.0 clone (stock reproduces the stall, the fix delivers both events with no hang; controls + full suite green), then rebased onto crossterm `master` and **filed upstream as [crossterm#1128](https://github.com/crossterm-rs/crossterm/pull/1128)** (not merged, **NOT vendored**) (`docs/CROSSTERM_1126_FIX_ANALYSIS.md`). **#15 open** — LibGibson still builds on unpatched crossterm 0.29.0. *Update 2026-11-07:* still unpatched crossterm 0.29.0 and #1128 still unmerged; LibGibson's own Unix terminal source (#282, `04c0ad2`) avoids the stall on that path only (see D9). |
 | Runtime Observatory diagnostic instrument | IMPLEMENTED + TESTED | Megaround: a live interactive loop over real session machinery (Million-Tick, Ownership-Duel, Restore-Failure, Endurance — the last two run a real supervised probe child under a PTY) plus deterministic `--dump` frames (Million-Tick/Ghost-Key/Ownership-Duel); unobserved layers render `?`; PTY smoke tests cover the live loop. Not built: a live Ghost-Key and Slow-Terminal (the Event Pressure Lab already provides the latter). See `docs/RUNTIME_OBSERVATORY.md`. |
-| Project is a release-candidate platform | NOT YET | Engineering alpha; operational, core-contract and distribution work outrank new features. |
+| Project is a release-candidate platform | 1.0 — CORE FROZEN | The CORE Rust API (RELEASE_CONTRACT §2) and C ABI (v1) are frozen as of the 1.0 declaration; the core-contract and distribution work that outranked new features is complete. Linux x86_64, GitHub-only; the GitHub release/tag is the remaining step. |

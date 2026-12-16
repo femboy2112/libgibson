@@ -1,4 +1,4 @@
-# Go bindings (engineering alpha)
+# Go bindings
 
 This cgo wrapper exposes a subset of LibGibson's C ABI. It requires a Go toolchain
 with cgo, a C compiler, and an installed **native LibGibson SDK** discoverable via

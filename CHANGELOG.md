@@ -2,18 +2,62 @@
 
 All notable changes to LibGibson are documented here. The format is based on
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project follows
-the 0.x Semantic Versioning rules defined in
-[`docs/RELEASE_CONTRACT.md`](docs/RELEASE_CONTRACT.md) — pre-1.0, a breaking change
-bumps the minor slot (`0.y`) and a compatible change bumps the patch slot (`0.y.z`).
-The project may also deliberately elect a minor bump to mark a substantial additive
-public subsystem or milestone (see the contract's "deliberate minor milestones"); 0.2.0
-is such a milestone.
+the 1.x Semantic Versioning rules defined in
+[`docs/RELEASE_CONTRACT.md`](docs/RELEASE_CONTRACT.md): a breaking **CORE** change bumps
+the major (`2.0.0`); an additive CORE change or an MSRV raise bumps the minor (`1.y.0`);
+a bug fix or experimental-tier churn bumps the patch (`1.0.z`). (Pre-1.0, a breaking
+change bumped the `0.y` minor slot; the 0.x entries below are recorded under those
+rules.)
 
-LibGibson is **engineering alpha**. Version 0.1.0 was released on GitHub on
-2026-09-25 (Linux x86_64: source plus a native SDK archive). It is **not** published
-to any package registry — no crates.io, PyPI, or Go module proxy upload.
+LibGibson is at **1.0 (CORE surface frozen)**; still GitHub-only, Linux x86_64, no
+registry upload. Version 0.1.0 was released on GitHub on 2026-09-25 (Linux x86_64:
+source plus a native SDK archive). It is **not** published to any package registry —
+no crates.io, PyPI, or Go module proxy upload.
 
 ## [Unreleased]
+
+## [1.0.0] — unreleased · GitHub release from `main` · name + date coordinator-settled at tag time
+
+The 1.0 line. The CORE Rust surface (RELEASE_CONTRACT §2) is **frozen**: a breaking CORE
+change now requires 2.0. The C ABI stays v1 (`GIBSON_ABI_VERSION` 1, 67 symbols); MSRV 1.85;
+Linux x86_64; GitHub-only (no crates.io / PyPI / Go proxy). The large experimental mass
+(figure/studio/living_matter/perform) stays off the 1.0 line (ADR 0006); the experimental
+tier keeps its weaker promise.
+- **Platforms and distribution:** Linux x86_64 only. GitHub-only: no crates.io, PyPI or Go module proxy upload. The Go module tag `bindings/go/v1.0.0` names the same commit as `v1.0.0`.
+
+### Added (CORE)
+- **Keyed show-through seam.** `Node::over_backdrop_text` (the Living-pane API that lets transparent
+  text composite over the resolved stage/backdrop) and `painter::paint_over_backdrop`, plus the
+  supporting background-intent compositing they rest on. This is the Minerva-consumed Living-pane
+  surface, promoted to CORE at 1.0. The rest of the keyed-show-through surface (e.g.
+  `ui::Element::over_backdrop_text`) stays EXPERIMENTAL under `ui`.
+
+### Added (Rust-only, experimental)
+- Kitty graphics **live** renderer (#479): real pixel output on kitty-class terminals, merged after
+  0.9.2.
+
+### Changed
+- **#444 — `ui::Interaction` is now `#[non_exhaustive]`** (experimental tier). Future fields
+  (e.g. the deferred multi-line text-area routing) are additive, not breaking, for external
+  consumers. Settled at 1.0 (ADR 0006).
+- **CORE enum/struct freeze — `#[non_exhaustive]`.** Growth-prone CORE enums (`BorderType`,
+  `FlexDirection`, `AlignItems`, `JustifyContent`, `Dimension`, `WrapMode`, `TextAlign`, `RenderMode`,
+  `InsertStrategy`, `AnchorState`, `TimeSource`, `TerminalLease`) and the `TerminalCapabilities` struct
+  are now `#[non_exhaustive]`, so post-1.0 additions (a new border style, a flex alignment, a capability
+  field) stay additive (`1.y`) instead of forcing a major. Downstream exhaustive `match`es now need a `_`
+  arm, and `TerminalCapabilities` is built by construct-then-mutate rather than a struct literal.
+  Genuinely-closed enums (`Color`, `FocusChange`, `Capability`, `ColorDepth`, `GlyphChoice`) stay
+  exhaustive by design. Zero ABI; consumer-verified against the Minerva pin.
+- **#351 — CORE layout measure correctness.** Text layout now budgets by painted columns (one shared
+  per-grapheme measure via `text::display_width`) instead of whole-string `unicode-width`, which is
+  ligature-aware and under-measured joined scripts (Arabic lam-alef, ZWJ-joined Hebrew), clipping the
+  following sibling. **Behaviour change:** any text containing such joined sequences, ZWJ/VS16 emoji, or
+  a grapheme cluster wider than two columns now lays out at its painted width; goldens regenerated
+  accordingly. The TextInput *value* path is unchanged (keeps `editor_cell_width`, #252).
+
+### Unchanged
+- `GIBSON_ABI_VERSION` 1 (67 symbols); `include/`, `abi/` and the bindings' ABI expectation.
+  MSRV 1.85. Linux x86_64 only.
 
 ## [0.9.2] — 2026-11-27 · GitHub release from `main` · "clear SIGKILL 2"
 

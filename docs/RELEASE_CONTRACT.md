@@ -1,6 +1,6 @@
 # LibGibson Release Contract
 
-**Status: engineering alpha · pre-1.0 (0.x) · Linux x86_64.**
+**Status: 1.0 · CORE surface frozen · Linux x86_64.**
 
 This document is the authoritative statement of what LibGibson promises to the
 people who consume it. It defines the versioning model, the Rust API stability
@@ -10,9 +10,12 @@ contains. The step-by-step release procedure lives in
 [`RELEASING.md`](RELEASING.md); the human-readable change history lives in
 [`../CHANGELOG.md`](../CHANGELOG.md).
 
-"Engineering alpha" means: **a reproducible, installable artifact with documented
-contracts.** It does *not* mean production-ready or forever-stable. 0.1.0 is a
-coherent thing to release under that classification; it is not a 1.0.
+**1.0** means the **CORE surface (§2) is frozen**: within the 1.x line it receives no
+breaking changes, and a breaking CORE change requires a new major (2.0). It does *not*
+mean every experimental module is frozen (§2 keeps its own weaker promise), nor that
+the platform set has widened (still Linux x86_64, §6), nor that anything is published
+to a registry (§1, state 3 — still never reached). The C ABI version
+(`GIBSON_ABI_VERSION`) stays independent of the package version (§3) and is **1**.
 
 ---
 
@@ -24,28 +27,30 @@ and the Go module all release in lockstep at that single version — no independ
 wrapper versioning until a real need forces it.
 
 The **C ABI version** (`GIBSON_ABI_VERSION`) is a *separate* integer and is **not**
-tied to the package version (see §5). A package release can advance without
-touching the ABI version; a breaking ABI change bumps `GIBSON_ABI_VERSION` even
-while the package stays 0.x.
+tied to the package version (see §3). A package release can advance without
+touching the ABI version; a breaking ABI change bumps `GIBSON_ABI_VERSION`
+independent of the package version.
 
 **Release names** ([decision 0004](decisions/0004-release-naming.md)): each release also has a
 name, `<utility> <signal> <patch>`, for example 0.7.11 = "clear SIGBUS 11". The name appears in
 the GitHub release title and the tag message only. Tag names and version strings stay plain
 SemVer.
 
-### 0.x SemVer semantics
+### 1.x SemVer semantics
 
-LibGibson is pre-1.0, so Cargo's 0.x compatibility rules apply. A consumer who
-writes `libgibson = "0.1"` accepts `>=0.1.0, <0.2.0`. Therefore:
+LibGibson is at 1.0, so Cargo's standard SemVer compatibility rules apply. A consumer
+who writes `libgibson = "1"` accepts `>=1.0.0, <2.0.0`. Therefore:
 
 | Change | Version bump | Notes |
 |---|---|---|
-| Bug fix, internal change, additive API (new fn/type/module), doc | `0.1.z → 0.1.(z+1)` (patch) | Source-compatible for CORE consumers. |
-| Breaking change to a CORE Rust API; removing/renaming public items; adding an enum variant (see §3); raising MSRV; changing an experimental API in a way that breaks a patch consumer | `0.1.z → 0.2.0` (the 0.x "breaking" slot) | Recorded in CHANGELOG. |
-| C ABI break | independent `GIBSON_ABI_VERSION` bump (§5) **plus** the package bump the source change warrants | The two version numbers move independently. |
+| Bug fix, internal change, doc, additive or breaking change to an **EXPERIMENTAL** API (§2) | `1.0.z → 1.0.(z+1)` (patch) | CORE source-compatibility preserved. Experimental churn is explicitly allowed at patch (§2). |
+| Additive **CORE** API (new fn/type/module); new variant on a `#[non_exhaustive]` CORE enum or field on a `#[non_exhaustive]` CORE struct; additive C ABI function; raising MSRV | `1.y.0` (minor) | Recorded in CHANGELOG. Additive only; nothing CORE removed or re-signatured. |
+| Breaking change to a **CORE** Rust API; removing/renaming a CORE public item; a variant added to an **exhaustive** CORE enum | `2.0.0` (major) | The frozen-surface promise: breaking CORE is a major event. |
+| C ABI break | independent `GIBSON_ABI_VERSION` bump (§3) **plus** the package bump the source change warrants | The two version numbers still move independently. |
 
-There is no 1.0 yet. 1.0 is when the CORE surface (§3) is frozen; that is out of
-scope for this round.
+**This is 1.0.** The CORE surface (§2) is frozen as of `v1.0.0`. The reference to the
+CORE tier is **§2** ("Rust API stability"); earlier drafts of this contract mis-cited
+it as §3 (which is the C ABI policy). A breaking CORE change now requires 2.0.
 
 **Deliberate minor milestones.** The table above sets the *minimum* bump a change
 requires. The project may also **elect** a `0.y` minor bump to mark a substantial new
@@ -281,13 +286,14 @@ substrate; `0.2.x` adds the semantic UI / design-system layer; `0.3.x` adds the
 experimental temporal display axis; `0.4.x` adds the experimental audio /
 HumanMusic axis; `0.5.x` adds the experimental interactive-instrument surface; `0.6.x`
 connects that surface to live producers and grows the C ABI additively for headless,
-inspectable consumers; later `0.x` milestones continue resolving architecture, portability and
-stability debt; `1.0` waits until the CORE public contract (§3) is genuinely stable and
-frozen.
+inspectable consumers; the `0.x` line resolved the CORE architecture and stability debt, and `1.0` froze the
+CORE public contract (§2). Post-1.0 minor lines add CORE surface additively; the large
+experimental mass (figure/studio/living_matter/perform) remains out of the 1.0 CORE
+promise (ADR 0006).
 
 ---
 
-## 2. Rust API stability (pre-1.0)
+## 2. Rust API stability (1.0 — CORE frozen)
 
 **Import note.** The package is `libgibson` but the library target is `gibson`
 (`Cargo.toml` `[lib] name = "gibson"`). When you depend on the `libgibson` package
@@ -295,20 +301,20 @@ frozen.
 imports as **`use gibson::…`**, not `use libgibson::…`. Examples in docs must use
 `gibson::`.
 
-The crate is already self-classified as "Engineering alpha" in its crate-level
-docs (`src/lib.rs`). This contract makes the tiers explicit.
+The crate's CORE tier is frozen at 1.0. This section is the authoritative tier list;
+a breaking change to any CORE item below requires a new major (2.0).
 
-### CORE (best-effort stability at 0.x)
+### CORE (frozen at 1.0)
 
-These modules are the load-bearing, C-ABI-adjacent surface. Within a given `0.y`
-patch line they receive no breaking changes; a breaking CORE change requires the
-next `0.y` minor and is recorded in the CHANGELOG:
+These modules are the load-bearing, C-ABI-adjacent surface. They are frozen at 1.0:
+no breaking change within 1.x, and a breaking CORE change requires 2.0. Additive CORE
+growth is a `1.y` minor, recorded in the CHANGELOG:
 
 - `cell` — `Cell`, `Color`, `Style`, `Span`, `Line`, `RichText`, `Theme`, `TextAlign`
 - `surface` — `Surface`, `Rect`, `BorderType`
-- `node` — `Node`, `NodeKind`, `LayoutStyle`, and the layout-style enums
+- `node` — `Node` (incl. `over_backdrop_text`, the Living-pane transparent-text compositing API, from 1.0), `NodeKind`, `LayoutStyle`, and the layout-style enums
 - `layout` — `compute_layout`, `wrap_text`, `wrap_rich_text`
-- `painter` — `paint`, `PaintContext`
+- `painter` — `paint`, `paint_over_backdrop` (from 1.0), `PaintContext`
 - `renderer` — `Renderer`, `RenderMode`, `InsertStrategy`, `AnchorState`, and (0.3.0) `FrameReport`
 - `context` — `Context`
 - `session` — `TerminalSession`, `TerminalLease` (process-global terminal-ownership lease); `TerminalSession::try_terminal_size` is an additive CORE method (0.8.0)
@@ -346,13 +352,13 @@ per-frame timing/accounting). These are stable-intent high-cadence rendering
 infrastructure; the ABI-v1 `RenderStats` layout is deliberately unchanged and
 `FrameReport` is a Rust-side addition only.
 
-### EXPERIMENTAL (may change or be removed between minor releases)
+### EXPERIMENTAL (may change or be removed in any release, including a patch)
 
 These are already marked "Experimental" in their own module docs and in the
 crate-level docs (`src/lib.rs`). They exist and are useful, but they carry **no**
-`0.y`-level stability promise: they may change signature, behavior, or be removed
-in any `0.2.0`-style release, and we will avoid — but do not guarantee against —
-breaking them in a pure patch:
+CORE-level stability promise: they may change signature, behavior, or be removed
+in any release, including a patch (§1 table), and we avoid — but do not guarantee
+against — breaking them gratuitously:
 
 - `scene` — entity/effect composition graph (`Scene`, `SceneEntity`, `Effect`, …)
 - `story` — narrative beat/reaction director (`Story`, `StoryDirector`, `Beat`, `TraceRetention`, …)
@@ -414,7 +420,7 @@ usability guarantee.
 
 `gibson::ffi` is `pub` because the `cdylib`/`staticlib` build targets require it,
 but it is **not a supported Rust API**. Rust consumers should use the safe modules
-above. The stability promise attached to `ffi` is the **C ABI promise** (§5), not a
+above. The stability promise attached to `ffi` is the **C ABI promise** (§3), not a
 Rust-level one.
 
 `transaction::TerminalTransaction` is internal renderer plumbing (the batched wire
@@ -424,49 +430,77 @@ before the first tag avoids a later `0.y` break, and it had no external consumer
 
 ### Enum extensibility (forward-compatibility note)
 
-The **extension-point enums are `#[non_exhaustive]`**, decided deliberately before
-the first release (the cheapest moment — adding `#[non_exhaustive]` *after*
-publication is itself source-breaking). For these, **adding a variant is a
-non-breaking `0.1.z` change**; downstream `match`es must therefore include a `_`
-wildcard arm:
+The **growth-prone CORE enums are `#[non_exhaustive]`**, sealed at or before 1.0 (the
+cheapest moment — adding `#[non_exhaustive]` to an already-frozen surface would itself be a
+source-breaking major change). For a `#[non_exhaustive]` CORE enum, **adding a variant is a
+non-breaking `1.y` minor**; for a `#[non_exhaustive]` CORE struct, adding a field is a
+non-breaking `1.y` minor. Downstream exhaustive `match`es must therefore carry a `_` wildcard
+arm, and downstream struct patterns a `..` rest.
+
+The `#[non_exhaustive]` CORE enums:
 
 - `node::NodeKind` — the primary extension point for new component kinds.
-- `input::Event` — new event kinds are expected (mouse routing is planned; focus).
+- `node::FlexDirection`, `node::AlignItems`, `node::JustifyContent`, `node::Dimension`,
+  `node::WrapMode` — the layout-style enums (a new flex / align / justify / dimension / wrap mode
+  is additive).
+- `surface::BorderType` — new border styles stay additive.
+- `cell::TextAlign` — a future alignment (e.g. `Justify`) stays additive.
+- `renderer::RenderMode`, `renderer::InsertStrategy`, `renderer::AnchorState` — renderer
+  operating / history-insertion / anchor modes.
+- `scheduler::FramePacing` — further pacing policies (0.3.0).
+- `clock::TimeSource` — further time-source kinds.
+- `session::TerminalLease` — read-only / diagnostic lease state (downstream matches it but never
+  constructs it, so sealing is pure upside).
+- `input::Event` — new event kinds are expected (mouse routing, focus).
 - `input::KeyCode` — the terminal key repertoire grows (function keys, Insert, …).
-- `glyph::SubcellGlyphMode` — further sub-cell families are plausible (2×3 sextants,
-  2×2 quadrants).
-- `scheduler::FramePacing` — further pacing policies are plausible (0.3.0, CORE).
-- `temporal::TemporalGate` — further static-fallback reasons are plausible (0.3.0,
-  experimental).
+- `input::MouseButton`, `input::MouseKind`, `input::KeyReleaseReporting` — the mouse / key-release
+  reporting repertoire.
+- `glyph::SubcellGlyphMode` — further sub-cell families (2×3 sextants, 2×2 quadrants).
+- `glyph::CellEncoder` — further cell-encoding backends.
 
-Several new 0.3.0 **structs** are also `#[non_exhaustive]` so future fields are
-additive, not breaking: CORE `renderer::FrameReport`, and experimental
-`temporal::{PresentationProfile, TemporalSafetyPolicy, TemporalCellProjection,
-TemporalDiagnostics}`. `temporal::ResetPolicy` is left exhaustive (a closed
-`Keep`/`Reset` pair).
+The `#[non_exhaustive]` CORE structs (so a future field is additive, not breaking):
+`renderer::FrameReport` and `capability::TerminalCapabilities` — the latter's module doc
+anticipates added terminal queries, so a new capability field is a `1.y` minor; construct it from
+downstream by construct-then-mutate, not a struct literal.
 
-The remaining public enums are **deliberately left exhaustive** because their value
-set is closed, so downstream exhaustive `match`es on them stay sound and adding a
-variant would (correctly) be a breaking `0.y` change:
+(Experimental modules carry their own `#[non_exhaustive]` enums and structs — e.g.
+`temporal::{TemporalGate, PresentationProfile, TemporalSafetyPolicy, TemporalCellProjection,
+TemporalDiagnostics}` — but, being EXPERIMENTAL (§2), they may change at any release regardless.
+`temporal::ResetPolicy` is left exhaustive, a closed `Keep`/`Reset` pair.)
 
+The remaining CORE public enums are **deliberately left exhaustive** because their value set is
+closed, so downstream exhaustive `match`es on them stay sound and adding a variant would
+(correctly) be a breaking **2.0** change:
+
+- `cell::Color` — the terminal color model is a closed set.
+- `input::FocusChange` — a closed `Gained`/`Lost` pair.
 - `capability::Capability` — a complete `Supported`/`Unsupported`/`Unknown` tri-state.
 - `capability::ColorDepth` — the closed set of color-realization tiers
   (`Mono`/`Ansi16`/`Ansi256`/`TrueColor`).
 - `glyph::GlyphChoice` — a closed `Auto`-or-explicit choice.
 
-`#[non_exhaustive]` is a Rust source-compatibility marker only: it changes no
-`#[repr]`, crosses no C ABI (no audited enum is `#[repr(C)]`; input events are
-*translated* at the FFI boundary, not shared by layout), and leaves
-`GIBSON_ABI_VERSION` unchanged. Construction of known variants from downstream is
-unaffected — only exhaustive matching requires the `_` arm. General guidance stands:
-**downstream code that matches LibGibson enums should include a `_` wildcard arm** to
-stay forward-compatible.
+**Frozen field-public value types.** `node::LayoutStyle` keeps its public fields (sealing it would
+break the downstream `LayoutStyle { …, ..Default::default() }` idiom); its field set is **frozen at
+1.0**, so adding a layout field is a **2.0** change. The same freeze applies to the intended-frozen
+value structs `cell::{Style, Span, Line}`, `surface::Rect`, and `node::Node`.
+
+**The 1.0 rule.** A variant added to a `#[non_exhaustive]` CORE enum, or a field added to a
+`#[non_exhaustive]` CORE struct, is a `1.y` minor; a variant added to an **exhaustive** CORE enum,
+or a field added to a frozen field-public value type, is a **2.0** major.
+
+`#[non_exhaustive]` is a Rust source-compatibility marker only: it changes no `#[repr]`, crosses no
+C ABI (no CORE enum is `#[repr(C)]`; input events are *translated* at the FFI boundary, not shared by
+layout), and leaves `GIBSON_ABI_VERSION` unchanged. Construction of known variants from downstream is
+unaffected — only exhaustive matching requires the `_` arm. General guidance stands: **downstream code
+that matches LibGibson enums should include a `_` wildcard arm**, and code that builds LibGibson
+structs by literal should prefer construct-then-mutate, to stay forward-compatible.
 
 ### Deprecations
 
-Pre-1.0, deprecated items are marked with `#[deprecated]` where practical and may
-be removed in the next `0.y` release. We do not promise a long deprecation window
-before 1.0.
+At 1.0, a deprecated **CORE** item keeps working within the 1.x line — removing it is a
+breaking CORE change and therefore a 2.0 event. Deprecated **EXPERIMENTAL** items are marked
+with `#[deprecated]` where practical and may be removed in any release. We do not promise a
+long deprecation window.
 
 ---
 
@@ -589,7 +623,7 @@ fails CI early.
 ## 6. Supported platforms
 
 - **Linux x86_64 (glibc)** is the only platform built and tested this round. The
-  release artifact is labeled `linux-x86_64` engineering alpha accordingly.
+  release artifact is labeled `linux-x86_64` accordingly (1.0; Linux x86_64 only).
 - Negotiated terminal capability axes: color depth (TrueColor / 256 / 16 / mono)
   and insert-line support. **Synchronized updates (CSI ?2026) are *requested*, not
   negotiated:** LibGibson emits the wrappers by default on a TTY (opt out via
@@ -665,15 +699,15 @@ checksums). Byte-for-byte reproducibility is **not** promised this round.
 
 ## 8. Security support
 
-See [`../SECURITY.md`](../SECURITY.md). Pre-1.0: only the latest 0.x line receives
+See [`../SECURITY.md`](../SECURITY.md). Only the latest released line receives
 fixes; there is no long-term stable security-support window; the private reporting
 path is as stated in `SECURITY.md`.
 
 ---
 
-## 9. What we explicitly do NOT promise (pre-1.0)
+## 9. What we explicitly do NOT promise (1.0)
 
-- No Rust API is frozen. 1.0 will define the frozen surface.
+- The CORE Rust surface (§2) **is** frozen; a breaking CORE change requires 2.0. The EXPERIMENTAL surface (§2) is **not** frozen and may change or be removed at any release, including a patch.
 - Experimental modules (§2) may change or be removed.
 - No cross-platform binary wheels or non-Linux artifacts yet.
 - No byte-for-byte build reproducibility (deterministic manifest + checksums instead).
