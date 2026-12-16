@@ -7,7 +7,8 @@
 //! renderer, `Context` or the session.
 
 use super::kitty::{
-    kitty_delete, kitty_place_virtual, placeholder_cells, ImageCache, MAX_PLACEHOLDER_DIM,
+    kitty_delete, kitty_place_virtual, placeholder_cells, ImageCache, ResidentImage,
+    MAX_PLACEHOLDER_DIM,
 };
 use crate::raster::RgbaRaster;
 use crate::surface::Surface;
@@ -27,6 +28,14 @@ pub enum BoxFallback {
     SizeConflict,
     /// The box has zero columns or zero rows.
     EmptyBox,
+    /// A keyed body asked for physical (measured-rectangle) placement, but no usable physical
+    /// metric was available this frame — the terminal reported no pixel size, or none was
+    /// measured yet (a degenerate [`PhysicalMetrics`](super::metrics::PhysicalMetrics)). The box
+    /// keeps its truthful cell fallback rather than place against an invented rectangle (kitty
+    /// living-stage seam, `femboy2112/libgibson#146`; issue #146's "truthful fallback"). A
+    /// keyless pixel box never takes this path — it is cell-space by definition and ignores
+    /// metrics.
+    NoMetrics,
     /// This frame's upload-byte budget ([`CacheLimits::max_frame_bytes`](super::kitty::CacheLimits::max_frame_bytes))
     /// is already spent by earlier uploads, so this fresh upload is deferred to a later frame;
     /// the box keeps the cell encoder this frame. The cache is left untouched, so the next frame
@@ -108,6 +117,18 @@ impl KittyFramePlan {
         Self::default()
     }
 
+    pub(super) fn queued_uploads(&self) -> usize {
+        self.frame_uploaded.len()
+    }
+
+    pub(super) fn is_upload_queued(&self, id: u32) -> bool {
+        self.frame_uploaded.contains(&id)
+    }
+
+    pub(super) fn upload_payload_bytes(&self) -> usize {
+        self.frame_payload_bytes
+    }
+
     /// A plan whose per-frame upload budget is `max_frame_bytes` base64 payload bytes (the
     /// [`CacheLimits::max_frame_bytes`](super::kitty::CacheLimits::max_frame_bytes) value). `0`
     /// means unbudgeted. The terminal adapter builds the plan this way so the live route enforces
@@ -157,20 +178,15 @@ impl KittyFramePlan {
         if cols == 0 || rows == 0 {
             return self.fall_back(BoxFallback::EmptyBox);
         }
-        let size = (cols.min(MAX_PLACEHOLDER_DIM), rows.min(MAX_PLACEHOLDER_DIM));
-
         // Per-frame upload budget (CacheLimits::max_frame_bytes). Peek the fresh-upload payload
         // before `ensure` (same discipline as rule 10): a box that would push this frame past the
         // budget is deferred, leaving the cache untouched so the next frame re-attempts it. The
         // first upload of a frame is always admitted (`frame_payload_bytes == 0`), so an image
         // larger than the whole budget still makes progress instead of never appearing. A hit or
         // a refused image reports 0 payload and is never deferred for budget.
-        let upload_estimate = if self.frame_budget_bytes != 0 {
-            cache.would_upload_payload_bytes(raster)
-        } else {
-            0
-        };
-        if upload_estimate != 0
+        let upload_estimate = cache.upload_payload_bytes(raster, |id| self.suspect.contains(&id));
+        if self.frame_budget_bytes != 0
+            && upload_estimate != 0
             && self.frame_payload_bytes != 0
             && self.frame_payload_bytes.saturating_add(upload_estimate) > self.frame_budget_bytes
         {
@@ -204,13 +220,33 @@ impl KittyFramePlan {
             self.uploads.extend_from_slice(&bytes);
             self.frame_uploaded.push(id);
             self.suspect.remove(&id);
-            // Charge this fresh upload's base64 payload against the frame budget. `upload_estimate`
-            // is the payload the budget peek measured; it is 0 both when the budget is disabled
-            // and on the suspect re-upload path (the content read as resident at peek time), so
-            // that path under-counts rather than over-defers — safe for the bound.
+            // Charge this fresh upload's base64 payload, including an abandoned upload retry.
             self.frame_payload_bytes = self.frame_payload_bytes.saturating_add(upload_estimate);
         }
 
+        self.place_image(id, cols, rows, fresh)
+    }
+
+    /// Plans an exact residency hit without requiring its raster. An unconfirmed upload must
+    /// go through the ordinary path, which can rebuild and retransmit it.
+    pub(super) fn place_resident(
+        &mut self,
+        cache: &mut ImageCache,
+        image: ResidentImage,
+        cols: u16,
+        rows: u16,
+    ) -> Option<BoxPlacement> {
+        if self.phase != Phase::Open {
+            self.begin_frame();
+        }
+        if self.suspect.contains(&image.id) || !cache.touch_resident(image) {
+            return None;
+        }
+        Some(self.place_image(image.id, cols, rows, false))
+    }
+
+    fn place_image(&mut self, id: u32, cols: u16, rows: u16, fresh: bool) -> BoxPlacement {
+        let size = (cols.min(MAX_PLACEHOLDER_DIM), rows.min(MAX_PLACEHOLDER_DIM));
         if self.frame_sizes.get(&id).is_some_and(|&s| s != size) {
             return self.fall_back(BoxFallback::SizeConflict);
         }
@@ -230,11 +266,16 @@ impl KittyFramePlan {
         self.frame_sizes.insert(id, size);
         BoxPlacement::Pixels {
             id,
-            cells: placeholder_cells(id, size.0, size.1),
+            // The plan builds the structural (background-free) placeholder cells; an optional box
+            // background is a cosmetic concern of the terminal adapter, which alone knows the
+            // reserved cell box and the body's fitted sub-box (the letterbox), so it applies the
+            // background and the margin fill there (seam #146). Keeping it out of the plan leaves
+            // this residency/upload engine — and its `tests/kitty_frame_plan.rs` pins — untouched.
+            cells: placeholder_cells(id, size.0, size.1, false),
         }
     }
 
-    fn fall_back(&mut self, why: BoxFallback) -> BoxPlacement {
+    pub(super) fn fall_back(&mut self, why: BoxFallback) -> BoxPlacement {
         self.fallbacks.push(why);
         BoxPlacement::Fallback(why)
     }

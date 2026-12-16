@@ -22,6 +22,7 @@ use crate::cell::{Cell, Color, Glyph, Style};
 use crate::raster::RgbaRaster;
 use crate::surface::Surface;
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 /// The placeholder codepoint: a Private Use character the terminal replaces with image pixels.
 pub const PLACEHOLDER: char = '\u{10EEEE}';
@@ -135,10 +136,19 @@ pub fn rowcolumn_diacritic(n: u16) -> Option<char> {
 
 /// A `cols x rows` surface of placeholder cells for image `id`. The cell at `(c, r)` holds
 /// U+10EEEE + the row-`r` diacritic + the column-`c` diacritic, with foreground
-/// `Color::Rgb(id >> 16, id >> 8, id)` and no other style. Both diacritics are always written
-/// (never inferred), so a cell is correct on its own wherever the diff or a clip puts it.
-/// `cols` and `rows` are clamped to [`MAX_PLACEHOLDER_DIM`].
-pub fn placeholder_cells(id: u32, cols: u16, rows: u16) -> Surface {
+/// `Color::Rgb(id >> 16, id >> 8, id)`. Both diacritics are always written (never inferred), so a
+/// cell is correct on its own wherever the diff or a clip puts it. `cols` and `rows` are clamped
+/// to [`MAX_PLACEHOLDER_DIM`].
+///
+/// `show_through` is the cell-background mode (kitty living-stage seam, `femboy2112/libgibson#146`):
+/// `false` emits foreground-only cells — **byte-identical to the pre-seam placeholder cell** and to
+/// every keyless caller — so where the resident image is transparent the terminal composites it
+/// over the terminal's own default background (black on a bare terminal). `true` marks every cell
+/// [`keep_bg`](crate::cell::Cell::keep_bg), so when the block is composited each cell inherits the
+/// destination's background and the terminal composites the straight-alpha body over whatever the
+/// stage already painted there (the shimmer underlay) — no flat fill, no rectangle. The fg carries
+/// the image id either way, so the mode never disturbs the id the terminal reads from the cell.
+pub fn placeholder_cells(id: u32, cols: u16, rows: u16, show_through: bool) -> Surface {
     let cols = cols.min(MAX_PLACEHOLDER_DIM);
     let rows = rows.min(MAX_PLACEHOLDER_DIM);
     let style = Style::new().fg(Color::Rgb((id >> 16) as u8, (id >> 8) as u8, id as u8));
@@ -152,7 +162,9 @@ pub fn placeholder_cells(id: u32, cols: u16, rows: u16) -> Surface {
             text.push(PLACEHOLDER);
             text.push(rd);
             text.push(cd);
-            surface.set_cell(c, r, Cell::new(Glyph::new(&text), style));
+            let mut cell = Cell::new(Glyph::new(&text), style);
+            cell.keep_bg = show_through;
+            surface.set_cell(c, r, cell);
         }
     }
     surface
@@ -200,7 +212,7 @@ fn fnv1a(mut h: u64, bytes: &[u8]) -> u64 {
 
 /// FNV-1a 64 over `(width, height, pixels)`: a fixed, dependency-free function, so ids agree
 /// across caches, processes and builds (std's hashers are randomized or unspecified).
-fn content_hash(raster: &RgbaRaster) -> u64 {
+pub(super) fn content_hash(raster: &RgbaRaster) -> u64 {
     let mut h = fnv1a(FNV_OFFSET, &raster.width().to_le_bytes());
     h = fnv1a(h, &raster.height().to_le_bytes());
     for px in raster.pixels() {
@@ -227,6 +239,14 @@ struct Entry {
     /// Kept for the byte compare that makes content, not the hash, the identity.
     raster: RgbaRaster,
     last_used: u64,
+    inserted_at: u64,
+}
+
+/// Identifies one cache entry, even if an evicted wire id is recycled for different pixels.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct ResidentImage {
+    pub(super) id: u32,
+    inserted_at: u64,
 }
 
 /// Content-identity id cache: the same pixels always map to the same id and are uploaded once.
@@ -247,6 +267,7 @@ pub struct ImageCache {
     /// terminal even though its residency is unconfirmed), so teardown still frees it.
     transmitted: BTreeSet<u32>,
     tick: u64,
+    hash_bytes: Option<AtomicUsize>,
 }
 
 impl Default for ImageCache {
@@ -267,6 +288,7 @@ impl ImageCache {
             entries: BTreeMap::new(),
             transmitted: BTreeSet::new(),
             tick: 0,
+            hash_bytes: None,
         }
     }
 
@@ -280,11 +302,44 @@ impl ImageCache {
     }
 
     fn keyed_hash(&self, raster: &RgbaRaster) -> u64 {
+        if let Some(bytes) = &self.hash_bytes {
+            bytes.fetch_add(4 + raster.pixels().len() * 4, Ordering::Relaxed);
+        }
         let h = (self.hasher)(raster);
         match self.limits.salt {
             None => h,
             Some(salt) => fnv1a(fnv1a(FNV_OFFSET, &salt.to_le_bytes()), &h.to_le_bytes()),
         }
+    }
+
+    pub(super) fn set_hash_telemetry(&mut self, enabled: bool) {
+        self.hash_bytes = enabled.then(AtomicUsize::default);
+    }
+
+    pub(super) fn take_hash_bytes(&mut self) -> usize {
+        self.hash_bytes
+            .as_mut()
+            .map_or(0, |bytes| std::mem::take(bytes.get_mut()))
+    }
+
+    pub(super) fn resident(&self, id: u32) -> Option<ResidentImage> {
+        self.entries.get(&id).map(|entry| ResidentImage {
+            id,
+            inserted_at: entry.inserted_at,
+        })
+    }
+
+    /// Touch the exact entry the caller already resolved to content.
+    pub(super) fn touch_resident(&mut self, image: ResidentImage) -> bool {
+        let Some(entry) = self.entries.get_mut(&image.id) else {
+            return false;
+        };
+        if entry.inserted_at != image.inserted_at {
+            return false;
+        }
+        self.tick += 1;
+        entry.last_used = self.tick;
+        true
     }
 
     /// Returns the id for `raster` (in `1..=MAX_IMAGE_ID`; without a collision a pure function
@@ -353,6 +408,7 @@ impl ImageCache {
                 hash,
                 raster: raster.clone(),
                 last_used: tick,
+                inserted_at: tick,
             },
         );
         self.transmitted.insert(id);
@@ -407,6 +463,14 @@ impl ImageCache {
     /// peeks before `ensure`, so a box deferred over budget leaves the cache untouched (the same
     /// discipline as [`would_evict`](Self::would_evict)).
     pub fn would_upload_payload_bytes(&self, raster: &RgbaRaster) -> usize {
+        self.upload_payload_bytes(raster, |_| false)
+    }
+
+    pub(super) fn upload_payload_bytes(
+        &self,
+        raster: &RgbaRaster,
+        needs_reupload: impl Fn(u32) -> bool,
+    ) -> usize {
         let bytes = usize::from(raster.width())
             .saturating_mul(usize::from(raster.height()))
             .saturating_mul(4);
@@ -416,8 +480,8 @@ impl ImageCache {
         let hash = self.keyed_hash(raster);
         if self
             .entries
-            .values()
-            .any(|e| e.hash == hash && e.raster == *raster)
+            .iter()
+            .any(|(&id, e)| e.hash == hash && e.raster == *raster && !needs_reupload(id))
         {
             return 0;
         }

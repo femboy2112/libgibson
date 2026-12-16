@@ -3,6 +3,7 @@ use crate::node::{
     AlignItems, Dimension, FlexDirection, JustifyContent, LayoutStyle, Node, NodeKind, WrapMode,
 };
 use crate::surface::Rect;
+use crate::text::display_width;
 use taffy::geometry::Rect as TaffyRect;
 use taffy::prelude::*;
 use taffy::style::{
@@ -11,7 +12,6 @@ use taffy::style::{
     LengthPercentageAuto, Position,
 };
 use unicode_segmentation::UnicodeSegmentation;
-use unicode_width::UnicodeWidthStr;
 
 // Actual invocation counts for the Stage/Context integration unit receipt only.
 // No counter or new API is present in a normal library build.
@@ -51,7 +51,7 @@ pub fn wrap_text(text: &str, wrap: WrapMode, max_width: u16) -> Vec<String> {
                 let mut current_w = 0;
 
                 for g in raw_line.graphemes(true) {
-                    let gw = UnicodeWidthStr::width(g) as u16;
+                    let gw = display_width(g) as u16;
                     if current_w + gw > max_width && current_w > 0 {
                         lines.push(current);
                         current = String::new();
@@ -70,7 +70,7 @@ pub fn wrap_text(text: &str, wrap: WrapMode, max_width: u16) -> Vec<String> {
 
                 let words = raw_line.split_inclusive(' ');
                 for word in words {
-                    let word_w = UnicodeWidthStr::width(word) as u16;
+                    let word_w = display_width(word) as u16;
                     if current_w + word_w > max_width && current_w > 0 {
                         lines.push(current.trim_end_matches(' ').to_string());
                         current = String::new();
@@ -80,7 +80,7 @@ pub fn wrap_text(text: &str, wrap: WrapMode, max_width: u16) -> Vec<String> {
                     // If a single word is wider than max_width, break it by characters
                     if word_w > max_width {
                         for g in word.graphemes(true) {
-                            let gw = UnicodeWidthStr::width(g) as u16;
+                            let gw = display_width(g) as u16;
                             if current_w + gw > max_width && current_w > 0 {
                                 lines.push(current);
                                 current = String::new();
@@ -150,7 +150,7 @@ pub fn wrap_rich_text(rich: &RichText, wrap: WrapMode, max_width: u16) -> Vec<Li
 
                 for span in &line.spans {
                     for g in span.text.graphemes(true) {
-                        let gw = UnicodeWidthStr::width(g) as u16;
+                        let gw = display_width(g) as u16;
                         if current_w + gw > max_width && current_w > 0 {
                             result.push(current);
                             current = Line::new().align(line.align);
@@ -171,7 +171,7 @@ pub fn wrap_rich_text(rich: &RichText, wrap: WrapMode, max_width: u16) -> Vec<Li
                 for span in &line.spans {
                     let words = span.text.split_inclusive(' ');
                     for word in words {
-                        let word_w = UnicodeWidthStr::width(word) as u16;
+                        let word_w = display_width(word) as u16;
 
                         if current_w + word_w > max_width && current_w > 0 {
                             result.push(current);
@@ -185,7 +185,7 @@ pub fn wrap_rich_text(rich: &RichText, wrap: WrapMode, max_width: u16) -> Vec<Li
 
                         if word_w > max_width {
                             for g in word.graphemes(true) {
-                                let gw = UnicodeWidthStr::width(g) as u16;
+                                let gw = display_width(g) as u16;
                                 if current_w + gw > max_width && current_w > 0 {
                                     result.push(current);
                                     current = Line::new().align(line.align);
@@ -294,17 +294,9 @@ fn convert_style(ls: &LayoutStyle) -> taffy::style::Style {
 /// `WordWrap`. Saturates at `u16::MAX`.
 fn unbreakable_width(line: &str, wrap: WrapMode) -> u16 {
     let w = match wrap {
-        WrapMode::NoWrap => UnicodeWidthStr::width(line),
-        WrapMode::CharWrap => line
-            .graphemes(true)
-            .map(UnicodeWidthStr::width)
-            .max()
-            .unwrap_or(0),
-        WrapMode::WordWrap => line
-            .split(' ')
-            .map(UnicodeWidthStr::width)
-            .max()
-            .unwrap_or(0),
+        WrapMode::NoWrap => display_width(line),
+        WrapMode::CharWrap => line.graphemes(true).map(display_width).max().unwrap_or(0),
+        WrapMode::WordWrap => line.split(' ').map(display_width).max().unwrap_or(0),
     };
     u16::try_from(w).unwrap_or(u16::MAX)
 }
@@ -336,7 +328,7 @@ fn measure_leaf(
             let lines = wrap_text(text, *wrap, max_w);
             let mut width: f32 = 0.0;
             for line in &lines {
-                let w = UnicodeWidthStr::width(&line[..]) as f32;
+                let w = display_width(&line[..]) as f32;
                 if w > width {
                     width = w;
                 }
@@ -393,7 +385,7 @@ fn measure_leaf(
         NodeKind::Rule { title, .. } => {
             let title_w = title
                 .as_ref()
-                .map(|t| UnicodeWidthStr::width(t.as_str()) as f32 + 6.0)
+                .map(|t| display_width(t.as_str()) as f32 + 6.0)
                 .unwrap_or(4.0);
             Size {
                 width: known_dimensions.width.unwrap_or(title_w),
@@ -415,9 +407,9 @@ fn measure_leaf(
             } else {
                 " "
             };
-            let frame_w = UnicodeWidthStr::width(frame) as f32;
+            let frame_w = display_width(frame) as f32;
             let total_w = match label {
-                Some(lbl) => frame_w + 1.0 + (UnicodeWidthStr::width(&lbl[..]) as f32),
+                Some(lbl) => frame_w + 1.0 + (display_width(&lbl[..]) as f32),
                 None => frame_w,
             };
             Size {
@@ -436,7 +428,7 @@ fn measure_leaf(
                 .sum::<usize>() as f32;
             let ph_w = placeholder
                 .as_ref()
-                .map(|p| UnicodeWidthStr::width(&p[..]) as f32)
+                .map(|p| display_width(&p[..]) as f32)
                 .unwrap_or(0.0);
             let content_w = val_w.max(ph_w) + 1.0; // cursor extra cell
             Size {
@@ -614,7 +606,7 @@ mod tests {
         let wrapped = wrap_text(text, WrapMode::WordWrap, 15);
         assert!(wrapped.len() >= 3);
         for line in &wrapped {
-            assert!(UnicodeWidthStr::width(&line[..]) <= 15);
+            assert!(display_width(&line[..]) <= 15);
         }
     }
 
@@ -688,6 +680,30 @@ mod tests {
         assert_eq!(col.children[0].computed_rect.height, 1);
         // Line 1 height is 1, gap is 1 -> Line 2 starts at y = 2
         assert_eq!(col.children[1].computed_rect.y, 2);
+    }
+
+    /// Regression: layout must budget the columns the painter actually advances,
+    /// not `unicode-width`'s ligature-aware whole-string width. Arabic lam-alef
+    /// (`لا`) and ZWJ-joined Hebrew collapse to one glyph for whole-string
+    /// `UnicodeWidthStr::width` (width 1), but the painter lays one cell per
+    /// grapheme cluster (2 columns), so the whole-string measure made the text
+    /// node's rect too narrow and clipped the following sibling (#351). Every
+    /// layout measure now shares `text::display_width`, the painted-column count.
+    #[test]
+    fn issue_351_layout_measures_painted_width_for_joined_scripts() {
+        // لا| : lam-alef paints 2 cells + '|' (1) = 3 columns, not the ligature 2.
+        assert_eq!(unbreakable_width("\u{644}\u{627}|", WrapMode::NoWrap), 3);
+        assert_eq!(unbreakable_width("\u{644}\u{627}|", WrapMode::WordWrap), 3);
+        // CharWrap min-content is the widest single grapheme cluster (1 here).
+        assert_eq!(unbreakable_width("\u{644}\u{627}|", WrapMode::CharWrap), 1);
+        // alef-ZWJ-lamed| : (1) + (1) + '|' (1) = 3 columns, not the joined 2.
+        assert_eq!(
+            unbreakable_width("\u{5D0}\u{200D}\u{5DC}|", WrapMode::NoWrap),
+            3
+        );
+        // The common ASCII / CJK paths are unchanged by the shared measure.
+        assert_eq!(unbreakable_width("hello", WrapMode::NoWrap), 5);
+        assert_eq!(unbreakable_width("日本", WrapMode::NoWrap), 4);
     }
 }
 

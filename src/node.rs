@@ -4,6 +4,7 @@ use std::sync::Arc;
 
 /// Flex direction for layout containers.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[non_exhaustive]
 pub enum FlexDirection {
     #[default]
     Column,
@@ -12,6 +13,7 @@ pub enum FlexDirection {
 
 /// Alignment along the cross axis.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum AlignItems {
     Start,
     End,
@@ -21,6 +23,7 @@ pub enum AlignItems {
 
 /// Justification along the main axis.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum JustifyContent {
     Start,
     End,
@@ -32,6 +35,7 @@ pub enum JustifyContent {
 
 /// Layout dimension constraints.
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
+#[non_exhaustive]
 pub enum Dimension {
     #[default]
     Auto,
@@ -97,6 +101,7 @@ impl Default for LayoutStyle {
 
 /// How text wraps when exceeding container bounds.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[non_exhaustive]
 pub enum WrapMode {
     #[default]
     NoWrap,
@@ -215,6 +220,77 @@ pub enum NodeKind {
 /// terminal adapter reads it on the lowered frame to decide, per box, whether to
 /// paint kitty placeholder cells (pixels) or leave the fitted cells (fallback);
 /// `cols`/`rows` are the box the fallback reserved, so the two share one layout.
+/// A consumer-owned, author-declared identity for a pixel-image body across frames
+/// (kitty living-stage seam, `femboy2112/libgibson#146`). A `u32` because the whole
+/// image-id space (cache ids, APC ids, the plan's `BTreeMap`s) is a 24-bit `u32` already.
+///
+/// On the hot path the renderer may treat a resident, unchanged key as identity and skip
+/// re-hashing and the full byte-compare of the source raster, on the author's promise that
+/// the same key always carries the same pixels (a debug build asserts the promise held).
+/// Keyless callers (`None` on [`PixelSource`]) keep the content-hash identity of the image
+/// cache, which already makes a resize a cache hit, so the key is a performance optimization,
+/// not a correctness requirement.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct ImageKey(pub u32);
+
+/// How an approved body is fitted into the measured physical rectangle (kitty living-stage
+/// seam, `femboy2112/libgibson#146`). The renderer owns the placement math; this is the
+/// author's declared intent, never guessed from the pixels.
+#[derive(Clone, Copy, Debug, PartialEq, Default)]
+#[non_exhaustive]
+pub enum FitIntent {
+    /// Uniform scale, whole body visible, no crop — the avatar default.
+    #[default]
+    Contain,
+    /// Uniform scale that fills the rectangle, cropping the overflow.
+    Cover,
+    /// A tight upper-body / portrait crop around `focus`, in normalized source space
+    /// `(x, y)` in `[0.0, 1.0]`, `(0.0, 0.0)` = top-left — resolution-independent.
+    PortraitCrop { focus: (f32, f32) },
+}
+
+/// The resolved stage context a keyed show-through body needs to be baked into an **opaque**
+/// image that shows the stage through its transparent pixels *per pixel* (kitty living-stage
+/// seam, `femboy2112/libgibson#146`, route C — the default passthrough contract: a transparent
+/// pixel is *air*, so the background comes through perfectly per pixel, and translucency stays a
+/// separate opt-in effect).
+///
+/// The presentation driver attaches this to a `show_through` body **after it has laid the frame
+/// out**, so it carries the two facts the pre-layout terminal adapter cannot derive itself: the
+/// stage's own opaque RGB underlay, and the body's resolved absolute top-left in cells. The
+/// adapter already measures `cell_px` each frame, so with these two it samples the underlay across
+/// the body's whole reserved box, contain-fits the master over that shimmer and uploads a full-box
+/// opaque image — continuous with the half-block pane, no per-cell inheritance, no added banding,
+/// and no black margin or letterbox. `None` (a hand-built node, or a body the driver never
+/// resolved) keeps the per-cell show-through fallback.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct StageBake {
+    /// The stage's composed RGB raster for this frame, below semantic foreground and at
+    /// half-block resolution (`width = viewport columns`, `height = 2 * viewport rows`).
+    /// Sampling these pixels phase-aligns show-through with the adjacent raster cells.
+    pub underlay: Arc<crate::raster::RgbRaster>,
+    /// The body box's resolved absolute top-left in cells, from the driver's own layout. The box's
+    /// underlay footprint starts at `(x, 2 * y)` in underlay pixels and spans the whole reserved
+    /// box (`cols` across, `2 * rows` down).
+    pub origin_cells: (u16, u16),
+    /// Absolute clip recorded by the driver, or `None` for low-level manual attachment.
+    pub visible_cells: Option<Rect>,
+    pub(crate) native: Option<Arc<crate::stage::NativeBackdrop>>,
+}
+
+impl StageBake {
+    /// Attach a resolved half-block backdrop to a low-level body with a known cell origin.
+    pub fn new(underlay: Arc<crate::raster::RgbRaster>, origin_cells: (u16, u16)) -> Self {
+        Self {
+            underlay,
+            origin_cells,
+            visible_cells: None,
+            native: None,
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct PixelSource {
     /// The caller's straight-alpha source, shared so cloning a node is cheap.
@@ -230,6 +306,57 @@ pub struct PixelSource {
     /// adapter must be able to swap back to cells (design section 9 rule 2) without the source
     /// tree being recompiled.
     pub fallback: Vec<Node>,
+    /// Consumer-declared identity for this body across frames, or `None` for a keyless
+    /// caller (content-hash identity). See [`ImageKey`].
+    pub key: Option<ImageKey>,
+    /// How the body is fitted into the measured physical rectangle. See [`FitIntent`].
+    pub fit: FitIntent,
+    /// Show-through compositing for the pixel box (kitty living-stage seam,
+    /// `femboy2112/libgibson#146`). `false` (the default) is **exactly** today's behaviour: the
+    /// placeholder cells carry no background, so a straight-alpha body composites over the
+    /// terminal's own default (which is black on a bare terminal). `true` makes the adapter emit
+    /// the fitted block as keep-dest-bg placeholder cells and place only that block (no reserved-box
+    /// fill, no letterbox), so the body composites over whatever the stage already painted under
+    /// each cell — the per-cell underlay (e.g. a shimmer) shows through the body's transparent
+    /// regions and the aspect-fit margins instead of a flat colour, which is what cures the
+    /// black/flat-box defect. It affects only the pixel route; the cell (non-pixel) fallback is
+    /// unchanged either way. Set by [`Element::show_through`](crate::ui::Element::show_through) on a
+    /// keyed pixel image.
+    pub show_through: bool,
+    /// The driver-resolved stage context for an **opaque per-pixel passthrough bake** (seam
+    /// #146 route C). `Some` only on a `show_through` body the presentation driver laid out this
+    /// frame; the terminal adapter then contain-fits the straight-alpha master over the real stage
+    /// underlay across the body's whole reserved box and uploads a full-box opaque image, so the
+    /// background shows through transparent pixels and the aspect-fit margins perfectly and
+    /// continuously with the pane. `None` keeps the per-cell show-through fallback.
+    /// Inert for layout and paint, like the rest of [`PixelSource`]. See [`StageBake`].
+    pub stage_bake: Option<StageBake>,
+}
+
+/// How an element's cell background is produced when it is painted.
+///
+/// This is the generic, render-target-independent "background/ink compositing"
+/// intent (seam #146 follow-on). It is distinct from a concrete background
+/// *colour*: it decides whether an element paints its own opaque background at
+/// all, or composites its ink over whatever layer is beneath it.
+///
+/// `Inherit` is a **semantic** intent, not a terminal escape: it is NOT
+/// [`Color::Reset`] / SGR 49 (terminal default). On every cell-based adapter it
+/// is realized by the compositor's `keep_bg` resolution (honest from truecolor
+/// down to mono); a future per-pixel renderer may realize the same intent as true
+/// alpha without any authoring change.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum BackgroundIntent {
+    /// Paint the element's own background: a box fills with its `background`
+    /// colour, a text run carries its style `bg`. Today's behaviour, and the
+    /// default, so existing output is byte-identical.
+    #[default]
+    Paint,
+    /// Paint no opaque cell background; composite the element's glyph + foreground
+    /// over whatever is already beneath it. A text run becomes `keep_bg` ink; a box
+    /// becomes NO PAINT (it lays no cell at all, rather than a rectangle of
+    /// inherited-background spaces that would overwrite the glyphs below).
+    Inherit,
 }
 
 /// A node in the declarative UI render tree.
@@ -257,6 +384,11 @@ pub struct Node {
     /// paint, and rides through `Clone`/transform/wrap like [`Self::tag`]. See
     /// [`PixelSource`].
     pub pixel_source: Option<PixelSource>,
+    /// Whether this node paints its own opaque background or composites its ink
+    /// over the layer beneath it. Pure data: rides through `Clone`/transform/wrap
+    /// like [`Self::tag`]; affects paint only, never layout. Defaults to
+    /// [`BackgroundIntent::Paint`] so unmarked nodes render exactly as before.
+    pub background_intent: BackgroundIntent,
 }
 
 impl Node {
@@ -269,6 +401,7 @@ impl Node {
             surface_fx: Vec::new(),
             tag: None,
             pixel_source: None,
+            background_intent: BackgroundIntent::Paint,
         }
     }
 
@@ -659,6 +792,63 @@ impl Node {
             _ => {}
         }
         self
+    }
+
+    /// Composite this node's ink over whatever is beneath it instead of painting an
+    /// opaque cell background ([`BackgroundIntent::Inherit`]).
+    ///
+    /// On a text run the glyphs become `keep_bg` ink that rides the layer below (a
+    /// stage/underlay shimmer, a sibling surface) with no opaque backing. On a box it
+    /// means NO PAINT — the box lays no background cells at all, so the content beneath
+    /// shows through unmodified (unlike `.background(..)`, and unlike filling with
+    /// inherited-background spaces, which would erase the glyphs below). A silent no-op
+    /// on kinds with no background to suppress. Works on both the raw [`Node`] path and
+    /// the semantic compile path, and survives skin style overlays, because the intent
+    /// is resolved at paint time, after styles are applied.
+    pub fn over_backdrop(mut self) -> Self {
+        self.background_intent = BackgroundIntent::Inherit;
+        self
+    }
+
+    /// Set this node's [`BackgroundIntent`] explicitly. See [`Node::over_backdrop`].
+    pub fn background_intent(mut self, intent: BackgroundIntent) -> Self {
+        self.background_intent = intent;
+        self
+    }
+
+    /// Mark every **text** node in this subtree to ink over the backdrop (seam #146
+    /// "DEATH-TO-NORTON", render-path follow-on): each [`NodeKind::Text`],
+    /// [`NodeKind::RichText`] and [`NodeKind::TextInput`] switches to
+    /// [`BackgroundIntent::Inherit`], while boxes, borders, rasters, rules and every other
+    /// kind keep [`BackgroundIntent::Paint`] untouched.
+    ///
+    /// This is the generic realization of the per-cell text background a skin bakes into its
+    /// styles (`styles.*.bg(surface)`): those grammar-**interior** text cells are built deep
+    /// inside a presenter and cannot be reached by an `Element::over_backdrop` on the outer
+    /// element (lowering applies that intent to the outer node only). Applying this to a
+    /// *compiled* grammar node reaches them, so a body painted into a standalone surface with
+    /// [`crate::paint_over_backdrop`] and composited with a `raster()` rides the stage beneath
+    /// it — the skin's opaque surface colour no longer fills behind the glyphs — while
+    /// deliberate opaque chrome (a filled box, a rail, a status line built separately) stays
+    /// exactly as before.
+    ///
+    /// Idempotent, and a no-op on a subtree with no text. Opt-in: a node never transformed by
+    /// this renders byte-identically to today.
+    pub fn over_backdrop_text(mut self) -> Self {
+        self.ink_text_over_backdrop_in_place();
+        self
+    }
+
+    fn ink_text_over_backdrop_in_place(&mut self) {
+        if matches!(
+            self.kind,
+            NodeKind::Text { .. } | NodeKind::RichText { .. } | NodeKind::TextInput { .. }
+        ) {
+            self.background_intent = BackgroundIntent::Inherit;
+        }
+        for child in &mut self.children {
+            child.ink_text_over_backdrop_in_place();
+        }
     }
 
     pub fn add_child(&mut self, child: Node) {

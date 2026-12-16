@@ -1,10 +1,10 @@
 use crate::cell::{Cell, Glyph, Style, TextAlign};
 use crate::input::{editor_cell_width, editor_cells, scroll_to_cursor};
 use crate::layout::{wrap_rich_text, wrap_text};
-use crate::node::{Node, NodeKind};
+use crate::node::{BackgroundIntent, Node, NodeKind};
 use crate::surface::{Rect, Surface};
+use crate::text::display_width;
 use unicode_segmentation::UnicodeSegmentation;
-use unicode_width::UnicodeWidthStr;
 
 /// Context maintained during painting traversal.
 #[derive(Debug, Default)]
@@ -17,8 +17,28 @@ pub struct PaintContext {
 
 /// Paints a laid-out UI node tree onto the target surface.
 pub fn paint(root: &Node, surface: &mut Surface) -> PaintContext {
+    paint_inner(root, surface, false)
+}
+
+/// Paints a laid-out UI node tree onto a **standalone** surface destined to be composited
+/// over a backdrop (seam #146 "DEATH-TO-NORTON", render-path follow-on).
+///
+/// Identical to [`paint`] except that a text node marked [`BackgroundIntent::Inherit`] (see
+/// [`Node::over_backdrop`] / [`Node::over_backdrop_text`]) painted onto this surface's bare
+/// opaque floor (`Surface::new`, `bg == None`) KEEPS its unresolved `keep_bg` flag instead of
+/// settling to `Color::Reset`. The flag then rides the `raster()` blit that composites this
+/// surface onto the real stage, where it resolves against the layer actually beneath — so a
+/// grammar body painted here, then embedded with `raster(..)`, shows the stage through its
+/// per-cell text background rather than the skin's opaque surface colour. A node that paints
+/// its own opaque background (a filled box, or text not marked inherit) is unaffected, so
+/// deliberate chrome stays opaque. Equivalent to [`paint`] for any tree with no inherit text.
+pub fn paint_over_backdrop(root: &Node, surface: &mut Surface) -> PaintContext {
+    paint_inner(root, surface, true)
+}
+
+fn paint_inner(root: &Node, surface: &mut Surface, over_backdrop: bool) -> PaintContext {
     let mut ctx = PaintContext::default();
-    paint_node(root, surface, surface.area(), 0, 0, &mut ctx);
+    paint_node(root, surface, surface.area(), 0, 0, over_backdrop, &mut ctx);
     ctx
 }
 
@@ -116,10 +136,11 @@ fn paint_node(
     clip: Rect,
     ox: i32,
     oy: i32,
+    over_backdrop: bool,
     ctx: &mut PaintContext,
 ) {
     if node.surface_fx.is_empty() {
-        paint_node_contents(node, surface, clip, ox, oy, ctx);
+        paint_node_contents(node, surface, clip, ox, oy, over_backdrop, ctx);
         return;
     }
     let cr = node.computed_rect;
@@ -152,6 +173,7 @@ fn paint_node(
         area,
         -(cr.x as i32),
         -(cr.y as i32),
+        over_backdrop,
         &mut local_ctx,
     );
     crate::surface_fx::SurfaceFx::apply_chain(&node.surface_fx, &mut local);
@@ -166,6 +188,7 @@ fn paint_node_contents(
     clip: Rect,
     ox: i32,
     oy: i32,
+    over_backdrop: bool,
     ctx: &mut PaintContext,
 ) {
     let cr = node.computed_rect;
@@ -200,7 +223,7 @@ fn paint_node_contents(
         let mut scratch = Surface::new_transparent(sw, sh);
         let prev_cursor = ctx.cursor_position.take();
         let scratch_area = scratch.area();
-        paint_node(node, &mut scratch, scratch_area, tx, ty, ctx);
+        paint_node(node, &mut scratch, scratch_area, tx, ty, over_backdrop, ctx);
         surface.blit_transparent_clipped(&scratch, origin_x, origin_y, rect);
         ctx.cursor_position = match ctx.cursor_position.take() {
             Some((cx, cy)) => {
@@ -227,25 +250,48 @@ fn paint_node_contents(
             border_style,
             background,
         } => {
-            if let Some(bg) = background {
-                let cell = Cell::space(Style::new().bg(*bg));
-                surface.fill_rect(rect, cell);
+            // `Inherit` is NO PAINT: skip the fill entirely so the layer beneath shows
+            // through, rather than laying a rectangle of inherited-background spaces that
+            // would overwrite the glyphs below (seam #146, DEATH-TO-NORTON L1).
+            if node.background_intent == BackgroundIntent::Paint {
+                if let Some(bg) = background {
+                    let cell = Cell::space(Style::new().bg(*bg));
+                    surface.fill_rect(rect, cell);
+                }
             }
             if let Some(bt) = border {
                 surface.draw_border(rect, *bt, *border_style);
             }
         }
         NodeKind::Text { text, style, wrap } => {
+            let inherit = node.background_intent == BackgroundIntent::Inherit;
             let lines = wrap_text(text, *wrap, rect.width);
             for (i, line) in lines.iter().enumerate() {
                 let line_y = rect.y + (i as u16);
                 if line_y >= rect.y + rect.height {
                     break;
                 }
-                surface.print_str(rect.x, line_y, line, *style, Some(rect.width));
+                if inherit {
+                    // Ink over the backdrop: glyphs become keep_bg cells with no opaque
+                    // background, so they ride the layer beneath (seam #146). This survives
+                    // the skin style overlay because it is applied here, after styling.
+                    surface.print_str_over_backdrop(
+                        rect.x,
+                        line_y,
+                        line,
+                        *style,
+                        Some(rect.width),
+                        over_backdrop,
+                    );
+                } else {
+                    surface.print_str(rect.x, line_y, line, *style, Some(rect.width));
+                }
             }
         }
         NodeKind::RichText { text, wrap } => {
+            // Ink over the backdrop (seam #146): when the node asks to inherit, each span's
+            // glyphs ride the layer beneath instead of carrying their own opaque span bg.
+            let inherit = node.background_intent == BackgroundIntent::Inherit;
             let lines = wrap_rich_text(text, *wrap, rect.width);
             for (i, line) in lines.iter().enumerate() {
                 let line_y = rect.y + (i as u16);
@@ -270,6 +316,8 @@ fn paint_node_contents(
                         span.text.as_str(),
                         span.style,
                         Some(max_x.saturating_sub(cur_x)),
+                        inherit,
+                        over_backdrop,
                     );
                     cur_x += written;
                     if cut {
@@ -288,7 +336,7 @@ fn paint_node_contents(
             if rect.height > 0 && rect.width > 0 {
                 let y = rect.y;
                 if let Some(t) = title {
-                    let title_w = UnicodeWidthStr::width(t.as_str()) as u16;
+                    let title_w = display_width(t.as_str()) as u16;
                     if rect.width >= title_w + 6 {
                         for x in rect.x..(rect.x + 3) {
                             surface.set_cell(x, y, Cell::new(Glyph::new("─"), *style));
@@ -383,6 +431,8 @@ fn paint_node_contents(
                 *placeholder_style,
                 *cursor_style,
                 *scroll_offset,
+                node.background_intent,
+                over_backdrop,
                 surface,
                 ctx,
             );
@@ -417,7 +467,7 @@ fn paint_node_contents(
         for child in &node.children {
             let (cx, cy) = child_origin(node, child, ox, oy);
             let mut layer = Surface::new_transparent(surface.width, surface.height);
-            paint_node(child, &mut layer, child_clip, cx, cy, ctx);
+            paint_node(child, &mut layer, child_clip, cx, cy, over_backdrop, ctx);
             surface.blit_transparent(&layer);
         }
         return;
@@ -425,7 +475,7 @@ fn paint_node_contents(
 
     for child in &node.children {
         let (cx, cy) = child_origin(node, child, ox, oy);
-        paint_node(child, surface, child_clip, cx, cy, ctx);
+        paint_node(child, surface, child_clip, cx, cy, over_backdrop, ctx);
     }
 }
 
@@ -439,6 +489,8 @@ fn paint_text_input(
     placeholder_style: Style,
     cursor_style: Style,
     scroll_offset: usize,
+    background_intent: BackgroundIntent,
+    defer_floor: bool,
     surface: &mut Surface,
     ctx: &mut PaintContext,
 ) {
@@ -446,6 +498,10 @@ fn paint_text_input(
         return;
     }
 
+    // Over the backdrop (seam #146): when the node asks to inherit, the input's glyphs and
+    // blanks ride the layer beneath instead of the opaque style background the skin injects.
+    // The glyph under the cursor is excepted below so its deliberate cursor decoration stays.
+    let inherit = background_intent == BackgroundIntent::Inherit;
     let y = rect.y;
     let graphemes: Vec<&str> = value.graphemes(true).collect();
     let total_graphemes = graphemes.len();
@@ -462,7 +518,18 @@ fn paint_text_input(
     //   the point. There is no second reverse-video "cursor block" to conflict.
     if total_graphemes == 0 {
         if let Some(ph) = placeholder {
-            surface.print_str(rect.x, y, ph, placeholder_style, Some(rect.width));
+            if inherit {
+                surface.print_str_over_backdrop(
+                    rect.x,
+                    y,
+                    ph,
+                    placeholder_style,
+                    Some(rect.width),
+                    defer_floor,
+                );
+            } else {
+                surface.print_str(rect.x, y, ph, placeholder_style, Some(rect.width));
+            }
             // Highlight the first placeholder grapheme in place; never blank it.
             highlight_cursor(&mut *surface, rect.x, y, cursor_style);
             ctx.cursor_position = Some((rect.x, y));
@@ -535,7 +602,12 @@ fn paint_text_input(
         // Straddling the left edge: blank its visible columns.
         if g_col < scroll_col {
             for dx in 0..(g_end - scroll_col) {
-                surface.set_cell(rect.x + dx as u16, y, Cell::space(style));
+                let blank = Cell::space(style);
+                if inherit {
+                    surface.set_cell_over_backdrop(rect.x + dx as u16, y, blank, defer_floor);
+                } else {
+                    surface.set_cell(rect.x + dx as u16, y, blank);
+                }
             }
             continue;
         }
@@ -548,9 +620,17 @@ fn paint_text_input(
             style
         };
         let mut cell_x = rect.x + (g_col - scroll_col) as u16;
+        // The glyph under the cursor keeps its deliberate reverse/selection decoration and its
+        // opaque cell; every other glyph rides the backdrop when the node asks to inherit.
+        let ride_backdrop = inherit && idx != cursor_idx;
         for glyph in &cells[first_cell[idx]..first_cell[idx + 1]] {
             let w = glyph.display_width as u16;
-            surface.set_cell(cell_x, y, Cell::new(glyph.clone(), cell_style));
+            let cell = Cell::new(glyph.clone(), cell_style);
+            if ride_backdrop {
+                surface.set_cell_over_backdrop(cell_x, y, cell, defer_floor);
+            } else {
+                surface.set_cell(cell_x, y, cell);
+            }
             cell_x += w;
         }
     }
@@ -611,6 +691,63 @@ mod tests {
         // Check child text
         assert_eq!(surface.get(1, 1).unwrap().glyph.grapheme.as_str(), "H");
         assert_eq!(surface.get(2, 1).unwrap().glyph.grapheme.as_str(), "i");
+    }
+
+    #[test]
+    fn show_through_cell_in_a_stack_inherits_a_sibling_background_not_black() {
+        // Regression for femboy2112/libgibson#146 (kitty living-stage seam). The stage frame
+        // is `Stack[ surface(shimmer underlay), semantic tree ]`, and a Stack composites each
+        // child through its OWN fresh transparent scratch layer. A keep_bg (show-through)
+        // placeholder cell in the upper child therefore never meets the underlay as its
+        // immediate destination — only a transparent layer. The inheritance must still resolve
+        // against the underlay on the final composite; the original bug cleared the flag against
+        // the transparent layer and painted the avatar box terminal-default black.
+        use crate::cell::Color;
+        let shimmer = Color::Rgb(20, 11, 30);
+        let (w, h) = (4u16, 2u16);
+
+        // Lower child: a full-viewport underlay, every cell carrying the background.
+        let mut underlay = Surface::new(w, h);
+        for y in 0..h {
+            for x in 0..w {
+                underlay.set_cell(x, y, Cell::space(Style::new().bg(shimmer)));
+            }
+        }
+
+        // Upper child: a raster with one show-through placeholder cell at (1,0).
+        let mut upper = Surface::new_transparent(w, h);
+        let mut ph = Cell::new(Glyph::new("X"), Style::new().fg(Color::Rgb(9, 9, 9)));
+        ph.keep_bg = true;
+        upper.set_cell(1, 0, ph);
+
+        let mut root = Node::stack()
+            .width(w as f32)
+            .height(h as f32)
+            .child(Node::surface(std::sync::Arc::new(underlay)))
+            .child(Node::raster(upper));
+        compute_layout(&mut root, w, h).unwrap();
+
+        let mut surface = Surface::new(w, h);
+        paint(&root, &mut surface);
+
+        let cell = surface.get(1, 0).unwrap();
+        assert_eq!(
+            cell.glyph.grapheme.as_str(),
+            "X",
+            "placeholder glyph placed"
+        );
+        assert_eq!(
+            cell.style.fg,
+            Some(Color::Rgb(9, 9, 9)),
+            "foreground preserved"
+        );
+        assert_eq!(
+            cell.style.bg,
+            Some(shimmer),
+            "show-through must inherit the underlay through the Stack scratch, not fall to black",
+        );
+        // An untouched neighbour is still the plain underlay.
+        assert_eq!(surface.get(0, 0).unwrap().style.bg, Some(shimmer));
     }
 
     #[test]

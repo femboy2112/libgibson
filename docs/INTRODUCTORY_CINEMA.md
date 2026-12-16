@@ -1,6 +1,6 @@
 # Introductory cinema and repository consolidation
 
-LibGibson remains an **engineering alpha**. The introduction is a directed,
+LibGibson is at **1.0** (CORE surface frozen). The introduction is a directed,
 72-second local simulation, not a real agent service. It demonstrates one
 information system changing its visual realization, entirely through Unicode
 cells and terminal colors.

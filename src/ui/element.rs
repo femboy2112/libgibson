@@ -159,6 +159,21 @@ pub struct Element<A> {
     pub(crate) effects: Vec<SurfaceFx>,
     /// Full-resolution source kept by [`pixel_image`]; `None` for every other element.
     pub(crate) source: Option<Arc<crate::raster::RgbaRaster>>,
+    /// [`pixel_image_keyed`]: the consumer's stable key for this body; `None` otherwise.
+    pub(crate) image_key: Option<crate::node::ImageKey>,
+    /// [`pixel_image_keyed`]: how the body fits the measured rect; `Contain` otherwise.
+    pub(crate) image_fit: crate::node::FitIntent,
+    /// [`Element::show_through`]: whether a pixel-image box composites over the stage underlay that
+    /// shows through it (`false` otherwise, and on every non-pixel element, where it is inert). See
+    /// [`Element::show_through`].
+    pub(crate) image_show_through: bool,
+    pub(crate) background_inherit: bool,
+    /// Whether [`Element::over_backdrop_text`] was set: carry [`BackgroundIntent::Inherit`] onto
+    /// every INTERIOR text node of the compiled subtree (seam #146), not just the outer node the
+    /// way [`Element::over_backdrop`] does. Composes with `background_inherit`; `false` otherwise.
+    ///
+    /// [`BackgroundIntent::Inherit`]: crate::node::BackgroundIntent::Inherit
+    pub(crate) background_inherit_text: bool,
 }
 impl<A> Element<A> {
     fn new(kind: ElementKind) -> Self {
@@ -185,6 +200,11 @@ impl<A> Element<A> {
             layout: Layout::default(),
             effects: vec![],
             source: None,
+            image_key: None,
+            image_fit: crate::node::FitIntent::Contain,
+            image_show_through: false,
+            background_inherit: false,
+            background_inherit_text: false,
         }
     }
     pub fn child(mut self, child: Self) -> Self {
@@ -353,6 +373,65 @@ impl<A> Element<A> {
         if let ElementKind::Input { placeholder, .. } = &mut self.kind {
             *placeholder = Some(value.into());
         }
+        self
+    }
+    /// Makes a pixel-image box ([`pixel_image`] / [`pixel_image_keyed`]) composite over the stage
+    /// underlay that shows through it, instead of over a flat fill.
+    ///
+    /// This matters only on the kitty pixel route, where a body is a straight-alpha image
+    /// composited by the terminal. By default the body composites over the terminal's own default
+    /// background (black on a bare terminal), so a transparent body on a painted stage shows a
+    /// black box. With `show_through` the adapter places the fitted body as keep-dest-bg
+    /// placeholder cells and leaves the aspect-fit margins untouched, so the terminal composites the
+    /// body over whatever the stage already painted under each cell — a per-cell underlay (e.g. a
+    /// shimmer gradient) shows through the body's transparent regions and the margins with no
+    /// rectangle edge. No colour argument: the background is the stage's, not the box's.
+    ///
+    /// A terminal adapter can also sample the Stage backdrop into the cell fallback when the
+    /// presentation driver resolved this body's placement. Bare image elements outside a Stage,
+    /// monochrome fallbacks and elements without a pixel source keep their ordinary cell route.
+    /// Like [`Element::placeholder`], this flag is inert on other element kinds.
+    pub fn show_through(mut self) -> Self {
+        self.image_show_through = true;
+        self
+    }
+    /// Composite this element's text over whatever is beneath it instead of carrying an
+    /// opaque cell background (the generic [`BackgroundIntent::Inherit`] intent, seam
+    /// #146). The glyphs become `keep_bg` ink that rides the layer below (a stage
+    /// underlay, a sibling surface) with no opaque backing, honest from truecolor down to
+    /// mono. Distinct from a terminal-default background: it composites over the real
+    /// layer beneath, it does not reset to SGR 49.
+    ///
+    /// Takes effect at paint time, after skin styling. On text it inherits each glyph's
+    /// background; on screens and containers it omits their background fill while retaining
+    /// borders and title chrome. It leaves child text styles in place.
+    ///
+    /// [`BackgroundIntent::Inherit`]: crate::node::BackgroundIntent::Inherit
+    pub fn over_backdrop(mut self) -> Self {
+        self.background_inherit = true;
+        self
+    }
+    /// Composite the INTERIOR text of this element's subtree over whatever is beneath it
+    /// (the generic [`BackgroundIntent::Inherit`] intent, seam #146), reaching text cells that
+    /// [`Element::over_backdrop`] cannot.
+    ///
+    /// `over_backdrop` lowers to the OUTER node only (compile marks `node.over_backdrop()`), so
+    /// when a presenter or a skin bakes an opaque surface background into the resolved styles of
+    /// GRAMMAR-INTERIOR text — a nested nav label, an info-pane body, a semantic chat line —
+    /// that per-cell background is unreachable from the outside. This marks every interior
+    /// [`text`] / label / rich-text / input node `Inherit` while leaving boxes, borders and
+    /// deliberate chrome (status / header / footer) `Paint`, so the interior glyphs ride the
+    /// layer below (a stage underlay) with no opaque backing. It is the [`Element`] analog of
+    /// [`crate::node::Node::over_backdrop_text`], applied during lowering.
+    ///
+    /// For an element tree composited by the MAIN compositor (no standalone surface + raster)
+    /// this is sufficient on its own. Composes with [`Element::over_backdrop`]. Takes effect at
+    /// paint time, so it survives the skin's style overlay. Default = `Paint` stays
+    /// byte-identical for any element that never calls this.
+    ///
+    /// [`BackgroundIntent::Inherit`]: crate::node::BackgroundIntent::Inherit
+    pub fn over_backdrop_text(mut self) -> Self {
+        self.background_inherit_text = true;
         self
     }
     /// Append ordinary local substrate post-processing after semantic motion.
@@ -635,10 +714,47 @@ pub fn pixel_image<A>(source: Arc<crate::raster::RgbaRaster>, max: (u16, u16)) -
     element.source = Some(source);
     element
 }
+/// [`pixel_image`] with a consumer-declared [`ImageKey`](crate::node::ImageKey) and
+/// [`FitIntent`](crate::node::FitIntent) for the kitty living-stage physical-placement route
+/// (`femboy2112/libgibson#146`). `key` is the body's stable identity across frames (hot-path
+/// cache identity); `fit` is how the body is fitted into the measured physical rectangle.
+/// Lowering carries both onto the box's [`PixelSource`](crate::node::PixelSource); they are
+/// inert for layout and for the cell fallback, which stays byte-identical to [`pixel_image`].
+pub fn pixel_image_keyed<A>(
+    source: Arc<crate::raster::RgbaRaster>,
+    max: (u16, u16),
+    key: crate::node::ImageKey,
+    fit: crate::node::FitIntent,
+) -> Element<A> {
+    let mut element = pixel_image(source, max);
+    element.image_key = Some(key);
+    element.image_fit = fit;
+    element
+}
 impl<A> Element<A> {
     /// The full-resolution source kept by [`pixel_image`]; `None` for every other element.
     pub fn image_source(&self) -> Option<&Arc<crate::raster::RgbaRaster>> {
         self.source.as_ref()
+    }
+    /// The [`ImageKey`](crate::node::ImageKey) set by [`pixel_image_keyed`]; `None` otherwise.
+    pub fn image_key(&self) -> Option<crate::node::ImageKey> {
+        self.image_key
+    }
+    /// The [`FitIntent`](crate::node::FitIntent) set by [`pixel_image_keyed`]; `Contain` otherwise.
+    pub fn image_fit(&self) -> crate::node::FitIntent {
+        self.image_fit
+    }
+    /// Whether [`Element::show_through`] was set on this pixel-image box; `false` otherwise.
+    pub fn image_show_through(&self) -> bool {
+        self.image_show_through
+    }
+    /// Whether [`Element::over_backdrop`] was set on this element; `false` otherwise.
+    pub fn background_inherit(&self) -> bool {
+        self.background_inherit
+    }
+    /// Whether [`Element::over_backdrop_text`] was set on this element; `false` otherwise.
+    pub fn background_inherit_text(&self) -> bool {
+        self.background_inherit_text
     }
 }
 pub fn heading<A>(value: impl Into<String>) -> Element<A> {

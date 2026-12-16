@@ -1,9 +1,8 @@
 # Security policy
 
-LibGibson is an engineering alpha. There is no formal stable security-support
-window yet; fixes are developed on `main`. Only the latest 0.x release line
-receives fixes — earlier 0.x releases are not back-ported, and there is no
-long-term-support commitment before 1.0. This matches the pre-1.0 policy in
+LibGibson is at 1.0. Security support still follows the latest released line only;
+fixes are developed on `main`. Earlier release lines are not back-ported, and there
+is no long-term stable support window. This matches the policy in
 [`docs/RELEASE_CONTRACT.md`](docs/RELEASE_CONTRACT.md).
 
 Do not put sensitive vulnerability details, credentials, or exploit material in

@@ -53,10 +53,9 @@ fn render(skin: Skin, env: UiEnvironment) -> (Surface, String, String) {
     let mut surface = Surface::new(env.width, env.height);
     paint(&node, &mut surface);
     let mut context = Context::headless(RenderMode::Fullscreen, env.width, env.height);
-    context.set_capabilities(TerminalCapabilities {
-        color_depth: env.color_depth,
-        ..TerminalCapabilities::truecolor()
-    });
+    let mut caps = TerminalCapabilities::truecolor();
+    caps.color_depth = env.color_depth;
+    context.set_capabilities(caps);
     context.set_sync_updates(false);
     context.set_root(node);
     context.render().unwrap();

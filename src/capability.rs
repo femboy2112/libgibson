@@ -45,6 +45,7 @@ pub enum ColorDepth {
 
 /// Passive capability snapshot for a terminal.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct TerminalCapabilities {
     pub color_depth: ColorDepth,
     pub synchronized_updates: Capability,

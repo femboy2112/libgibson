@@ -94,7 +94,6 @@ fn a_command_round_trips_while_the_producer_floods_large_fields() {
     // stream keeps flowing the whole time (fields still arrive alongside the ack).
     let deadline = Instant::now() + Duration::from_secs(30);
     let mut fields_seen = 0u64;
-    let mut max_tick = 0u64;
     while ch.acknowledged() == 0 && Instant::now() < deadline {
         let mut batch: Vec<WireMessage> = Vec::new();
         reader.drain(&mut |m| batch.push(m));
@@ -103,9 +102,8 @@ fn a_command_round_trips_while_the_producer_floods_large_fields() {
                 WireBody::Ack(ack) => {
                     let _ = ch.resolve(msg.source, ack);
                 }
-                WireBody::Field(f) => {
+                WireBody::Field(_) => {
                     fields_seen += 1;
-                    max_tick = max_tick.max(f.model_tick);
                 }
                 _ => {}
             }
@@ -130,11 +128,14 @@ fn a_command_round_trips_while_the_producer_floods_large_fields() {
         fields_seen > 0,
         "fields must keep flowing while the command round-trips; got {fields_seen}"
     );
-    // REAL FLOOD: the producer advanced its model many ticks (coalesced latest-wins), so the ack
-    // round-trip happened against a genuinely busy stdout, not a trickle.
+    // REAL FLOOD (throughput-independent): the deadlock-breaking mechanism actually engaged — the
+    // bounded buffer collapsed superseded same-source snapshots (latest-wins, Reader::coalesced).
+    // This asserts that coalescing FIRED, not how far the slow Python producer's model happened to
+    // advance on this machine; the old `max_tick > 3` proxy flaked on an idle/slow box (#454).
+    let coalesced = reader.coalesced();
     assert!(
-        max_tick > 3,
-        "the producer must have flooded many fields (latest model_tick large); got {max_tick}"
+        coalesced > 0,
+        "the flood must have coalesced superseded snapshots (latest-wins); the collapse never engaged: coalesced={coalesced}"
     );
 
     // Tear down: stop the flood deterministically rather than waiting out --frames.

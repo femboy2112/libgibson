@@ -1,6 +1,6 @@
 # Releasing LibGibson
 
-LibGibson is **engineering alpha**. This is the procedure to produce and inspect a
+LibGibson is at **1.0** (CORE surface frozen). This is the procedure to produce and inspect a
 release candidate and — **only after explicit human approval** — to publish it.
 Nothing here happens automatically, and Claude does not perform the publication
 steps on its own. What a release promises is defined in

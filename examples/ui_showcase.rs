@@ -1184,4 +1184,121 @@ mod tests {
             }
         }
     }
+
+    // --- Consumer-#2 durable pin: measure==paint on joined scripts (#351 + F5) ---
+    //
+    // Each witness paints exactly 2 columns, but whole-string `unicode-width` diverges from the
+    // painted per-cluster width in BOTH directions: it ligature-collapses lam-alef and ZWJ-Hebrew
+    // to width 1 (UNDER-measure => clip risk) and sums the woman-scientist ZWJ emoji / Devanagari
+    // conjunct past 2 (OVER-measure => sibling-push risk). `gibson::text::display_width` (per
+    // grapheme cluster, capped at 2, pinned == paint) is the correct 2 for every one.
+    const JOINED_SCRIPT_WITNESSES: [(&str, &str); 4] = [
+        (
+            "\u{0644}\u{0627}",
+            "Arabic lam-alef (whole-string ligature-collapses to 1 -> clip risk)",
+        ),
+        (
+            "\u{05D0}\u{200D}\u{05DC}",
+            "ZWJ-joined Hebrew aleph-lamed (collapses to 1 -> clip risk)",
+        ),
+        (
+            "\u{1F469}\u{200D}\u{1F52C}",
+            "woman-scientist ZWJ emoji (sums past 2 -> push risk)",
+        ),
+        (
+            "\u{0915}\u{094D}\u{0937}\u{093F}",
+            "Devanagari conjunct ksssi (sums past 2 -> push risk)",
+        ),
+    ];
+
+    /// #351 + painter: in the painted output a sibling packed immediately after a joined-script
+    /// label sits at exactly the label's painted width — never shoved right by an over-measure,
+    /// never overlapping an under-measured (clipped) label. Chrome-free `render_node_to_lines`,
+    /// at several terminal widths.
+    #[test]
+    fn joined_scripts_paint_with_no_clip_and_no_sibling_push() {
+        use gibson::cell::Style;
+        use gibson::node::{JustifyContent, Node};
+        use gibson::renderer::render_node_to_lines;
+        use gibson::text::display_width;
+
+        for (label, desc) in JOINED_SCRIPT_WITNESSES {
+            assert_eq!(
+                display_width(label),
+                2,
+                "witness {desc} must paint 2 columns (measure==paint anchor)"
+            );
+
+            for width in [80u16, 40, 12] {
+                // A '|' (ASCII, unambiguous) packed right after the label. If the label is clipped
+                // the full label is not present; if it over-measures, padding cells appear between
+                // it and the '|'. Either way `{label}|` stops being contiguous.
+                let mut row = Node::row()
+                    .justify_content(JustifyContent::Start)
+                    .child(Node::text(label, Style::default()))
+                    .child(Node::text("|", Style::default()));
+                let lines = render_node_to_lines(&mut row, false, width).unwrap();
+                let want = format!("{label}|");
+                assert!(
+                    lines.first().is_some_and(|l| l.contains(want.as_str())),
+                    "witness {desc} @ width {width}: painted row must contain the full label \
+                     immediately followed by its sibling (no clip, no push). want {want:?}, got {:?}",
+                    lines.first()
+                );
+
+                // The label alone paints its full glyph sequence at exactly its 2-column width.
+                let mut solo = Node::text(label, Style::default());
+                let solo_lines = render_node_to_lines(&mut solo, false, width).unwrap();
+                let painted = solo_lines.first().map(|l| l.trim_end()).unwrap_or_default();
+                assert!(
+                    painted.contains(label),
+                    "witness {desc} @ width {width}: standalone label clipped; painted {painted:?}"
+                );
+                assert_eq!(
+                    display_width(painted.trim_start()),
+                    2,
+                    "witness {desc} @ width {width}: standalone label must paint 2 columns; painted {painted:?}"
+                );
+            }
+        }
+    }
+
+    /// F5 (`renderer.rs` `wrap_render_width`): preformatted (`WrapMode::NoWrap`) content is rendered
+    /// at its painted column width, not the ligature-collapsed whole-string width — so a
+    /// joined-script line WIDER than the terminal keeps every cell instead of being clipped to a
+    /// too-narrow canvas. Drives the live `Renderer` commit path; non-tty so the committed bytes
+    /// are the plain painted lines.
+    #[test]
+    fn preformatted_joined_scripts_commit_at_painted_width_never_ligature_clipped() {
+        use gibson::node::WrapMode;
+        use gibson::renderer::Renderer;
+        use gibson::session::TerminalSession;
+        use gibson::text::display_width;
+
+        for (witness, desc) in JOINED_SCRIPT_WITNESSES {
+            // Repeat so the painted width (6) exceeds the tiny terminal (4): exactly the regime
+            // where `wrap_render_width`'s measure sizes the render canvas, and an under-measure
+            // would clip the right edge.
+            let content = witness.repeat(3);
+            assert_eq!(
+                display_width(&content),
+                6,
+                "witness {desc}: repeated content must paint 6 columns"
+            );
+
+            let mut session = TerminalSession::headless(4, 10);
+            session.is_tty = false; // committed scrollback emits as plain, ansi-free lines
+            let mut renderer = Renderer::new(RenderMode::Inline);
+            let mut out: Vec<u8> = Vec::new();
+            renderer
+                .commit_text_with_mode(&content, WrapMode::NoWrap, &mut session, &mut out)
+                .unwrap();
+            let emitted = String::from_utf8_lossy(&out);
+            assert!(
+                emitted.contains(content.as_str()),
+                "witness {desc}: preformatted content wider than the terminal must commit every \
+                 cell (painted width, not ligature width); emitted {emitted:?}"
+            );
+        }
+    }
 }

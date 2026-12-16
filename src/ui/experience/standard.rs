@@ -28,19 +28,28 @@ impl Standard {
     pub fn new() -> Self {
         Self
     }
-}
 
-impl<A: Clone> Grammar<A> for Standard {
-    fn name(&self) -> &'static str {
-        "STANDARD"
-    }
-
-    fn present(
-        &mut self,
+    /// Presents the same navigation and panel without their background fills.
+    ///
+    /// Use when the host already paints a stage beneath the experience. Borders, text styles,
+    /// controls, keys, and the presentation receipt retain their usual behavior.
+    pub fn present_on_backdrop<A: Clone>(
+        &self,
         experience: &Experience<A>,
         state: &PresentationState,
         env: &UiEnvironment,
         now: Duration,
+    ) -> Presented<A> {
+        self.present_with_backdrop(experience, state, env, now, true)
+    }
+
+    fn present_with_backdrop<A: Clone>(
+        &self,
+        experience: &Experience<A>,
+        state: &PresentationState,
+        env: &UiEnvironment,
+        now: Duration,
+        inherit_floor: bool,
     ) -> Presented<A> {
         let active_idx = state.active_index(experience);
         let active = experience.destinations.get(active_idx);
@@ -152,16 +161,38 @@ impl<A: Clone> Grammar<A> for Standard {
         let active_title = active
             .map(|d| d.title.to_uppercase())
             .unwrap_or_else(|| "—".to_string());
-        let root = screen::<A>().child(
+        let mut floor = screen::<A>();
+        let mut active_panel = panel::<A>(active_title).grow(1.0).child(content);
+        if inherit_floor {
+            floor = floor.over_backdrop();
+            active_panel = active_panel.over_backdrop();
+        }
+        let root = floor.child(
             column::<A>()
                 .padding(1)
                 .gap(1)
                 .child(heading(experience.title.clone()))
                 .child(nav)
-                .child(panel::<A>(active_title).grow(1.0).child(content)),
+                .child(active_panel),
         );
 
         Presented::new(root, receipt)
+    }
+}
+
+impl<A: Clone> Grammar<A> for Standard {
+    fn name(&self) -> &'static str {
+        "STANDARD"
+    }
+
+    fn present(
+        &mut self,
+        experience: &Experience<A>,
+        state: &PresentationState,
+        env: &UiEnvironment,
+        now: Duration,
+    ) -> Presented<A> {
+        self.present_with_backdrop(experience, state, env, now, false)
     }
 
     fn interpret(

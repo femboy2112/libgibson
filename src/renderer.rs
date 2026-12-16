@@ -9,10 +9,10 @@ use crate::surface::Surface;
 use crate::transaction::TerminalTransaction;
 use std::io::{self, Write};
 use std::time::{Duration, Instant};
-use unicode_width::UnicodeWidthStr;
 
 /// Operating mode of the renderer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[non_exhaustive]
 pub enum RenderMode {
     /// Default inline mode: coexists with normal terminal scrollback history.
     #[default]
@@ -23,6 +23,7 @@ pub enum RenderMode {
 
 /// Which mechanism was used to insert history above the live region.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum InsertStrategy {
     /// Print the history rows and use `CSI L` (Insert Lines) at the region top,
     /// so the existing live framebuffer is not repainted at all.
@@ -47,6 +48,7 @@ impl InsertStrategy {
 /// [`AnchorState::Invalid`] and must be re-established before ordinary diff
 /// rendering resumes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum AnchorState {
     /// No trustworthy anchor; the next frame must fully re-establish the region.
     Invalid,
@@ -1190,9 +1192,9 @@ impl Renderer {
         // fast path cannot account for, which would drift the live region below.
         // Force the always-correct repaint fallback for those. (WordWrap/CharWrap
         // content is bounded to the terminal width, so this never fires for them.)
-        let any_line_exceeds_width = lines
-            .iter()
-            .any(|l| UnicodeWidthStr::width(strip_ansi_escapes(l).as_str()) > term_cols as usize);
+        let any_line_exceeds_width = lines.iter().any(|l| {
+            crate::text::display_width(strip_ansi_escapes(l).as_str()) > term_cols as usize
+        });
 
         // The fast path relies on trustworthy relative cursor/region state and on
         // `CSI L` actually being supported. Unknown capability is NOT treated as
@@ -1528,7 +1530,7 @@ fn wrap_render_width(text: &str, wrap: WrapMode, term_cols: u16) -> u16 {
         // clipped, and never narrower than the terminal.
         WrapMode::NoWrap => text
             .split('\n')
-            .map(|line| UnicodeWidthStr::width(line) as u16)
+            .map(|line| crate::text::display_width(line) as u16)
             .max()
             .unwrap_or(0)
             .max(term_cols)

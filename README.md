@@ -64,7 +64,7 @@ procedural audio.
 > the bounded C capture drain (`gibson_take_rendered_output`, `gibson_clear_rendered_output`) that
 > 0.6.0 lacked ([#297](https://github.com/femboy2112/libgibson/issues/297)).
 
-> **Engineering alpha.** Linux x86_64 is the best-tested environment. The core
+> **1.0 — CORE surface frozen.** Linux x86_64 is the supported platform. The core
 > engine is implemented and tested; Scene, Story, software graphics, and audio /
 > HumanMusic are experimental, Rust-only APIs. *Capability is not an API-stability promise* — see
 > [status & support](#status--support).

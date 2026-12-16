@@ -26,8 +26,10 @@
 //! frame.snapshot.frame_report = Some(ctx.last_frame_report());
 //! # Ok::<(), Box<dyn std::error::Error>>(())
 //! ```
-use super::raster_plane::{self, RasterAnchor, RasterError, RasterLimits, RasterPlane};
-use crate::raster::RgbRaster;
+use super::raster_plane::{
+    self, NativeBackdrop, RasterAnchor, RasterError, RasterLimits, RasterPlane,
+};
+use crate::raster::{downscale_area_by, RgbRaster, MAX_RASTER_DIMENSION};
 use crate::ui::experience::FrameDemand;
 use crate::ui::{Compiled, ElementState, Key, MotionPreference, PaintedRegion, ResolvedTarget};
 use crate::{FrameReport, Node, Rect, Surface};
@@ -72,6 +74,8 @@ pub struct SourceDemand {
 pub struct FrameParts<'a, A> {
     pub compiled: Compiled<A>,
     pub viewport: (u16, u16),
+    /// Half-block raster for `resolve_frame`, or the original RGB viewport source for
+    /// `resolve_frame_from_source`.
     pub underlay: &'a RgbRaster,
     pub planes: &'a [RasterPlane],
     pub focus: Option<&'a Key>,
@@ -171,6 +175,54 @@ impl<A> StageFrame<A> {
     }
 }
 
+/// Whether any node in this subtree is a show-through pixel body (seam #146 route C).
+fn has_show_through(node: &Node) -> bool {
+    node.pixel_source.as_ref().is_some_and(|ps| ps.show_through)
+        || node.children.iter().any(has_show_through)
+}
+
+/// Attaches the resolved stage context ([`crate::node::StageBake`]) to every show-through pixel
+/// body, so the pre-layout terminal adapter can bake it into an opaque per-pixel passthrough
+/// (seam #146 route C). `ox`/`oy` accumulate the painter's origin exactly as
+/// [`raster_plane::locate`] and the painter do (via [`crate::painter::child_origin`]), so a body
+/// under a scrolled viewport or an absolutely-positioned ancestor is still sampled at the absolute
+/// cell it is finally painted at. In ordinary flow the accumulator stays zero and the absolute
+/// origin is the node's own `computed_rect`.
+fn attach_stage_bake(
+    node: &mut Node,
+    underlay: &Arc<RgbRaster>,
+    native: &Option<Arc<NativeBackdrop>>,
+    clip: Rect,
+    ox: i32,
+    oy: i32,
+) {
+    let abs_x = (i32::from(node.computed_rect.x)).saturating_add(ox).max(0) as u16;
+    let abs_y = (i32::from(node.computed_rect.y)).saturating_add(oy).max(0) as u16;
+    let visible = crate::painter::visible_rect(node, clip, ox, oy);
+    let children_clip = crate::painter::child_clip_rect(node, visible);
+    if let Some(ps) = node.pixel_source.as_mut() {
+        if ps.show_through {
+            ps.stage_bake = Some(crate::node::StageBake {
+                underlay: Arc::clone(underlay),
+                origin_cells: (abs_x, abs_y),
+                visible_cells: Some(visible),
+                native: native.clone(),
+            });
+        }
+    }
+    for i in 0..node.children.len() {
+        let (cx, cy) = crate::painter::child_origin(node, &node.children[i], ox, oy);
+        attach_stage_bake(
+            &mut node.children[i],
+            underlay,
+            native,
+            children_clip,
+            cx,
+            cy,
+        );
+    }
+}
+
 #[derive(Debug, Clone, Copy)]
 struct Segment {
     from: PixelRect,
@@ -262,6 +314,84 @@ impl PresentationDriver {
         &mut self,
         now: Duration,
         parts: FrameParts<'_, A>,
+        limits: RasterLimits,
+    ) -> Result<StageFrame<A>, StageError> {
+        self.resolve(now, parts, None, limits)
+    }
+
+    /// Resolves one frame from an original RGB raster mapped across the viewport.
+    ///
+    /// Cell rendering uses an area-filtered half-block sample. The native show-through route
+    /// retains the original base and the ordered, clipped lower planes until it samples its
+    /// own destination. Semantic text, focus and input use the same compiled tree in both
+    /// cases. This does not turn the entire viewport into a terminal image.
+    pub fn resolve_frame_from_source<A>(
+        &mut self,
+        now: Duration,
+        parts: FrameParts<'_, A>,
+        mut limits: RasterLimits,
+    ) -> Result<StageFrame<A>, StageError> {
+        let original = parts.underlay;
+        let (w, h) = parts.viewport;
+        let ph = h.checked_mul(2).filter(|&n| n <= MAX_RASTER_DIMENSION);
+        let Some(ph) = ph.filter(|&n| n != 0 && w != 0 && w <= MAX_RASTER_DIMENSION) else {
+            return Err(RasterError::Viewport.into());
+        };
+        if original.pixels().is_empty() {
+            return Err(RasterError::Viewport.into());
+        }
+        if (original.width(), original.height()) == (w, ph) {
+            return self.resolve(now, parts, None, limits);
+        }
+        limits.pixels = limits
+            .pixels
+            .checked_sub(original.pixels().len() as u64 + u64::from(w) * u64::from(ph))
+            .ok_or(RasterError::Budget)?;
+        if u64::from(w) * u64::from(ph) > limits.pixels {
+            return Err(RasterError::Budget.into());
+        }
+        let cell_rgba = downscale_area_by(
+            original.width(),
+            original.height(),
+            |i| {
+                let (r, g, b) = original.pixels()[i];
+                [r, g, b, 255]
+            },
+            w,
+            ph,
+        );
+        let mut sampled = RgbRaster::new(w, ph);
+        for (dst, &[r, g, b, _]) in sampled.pixels_mut().iter_mut().zip(cell_rgba.pixels()) {
+            *dst = (r, g, b);
+        }
+        let FrameParts {
+            compiled,
+            viewport,
+            planes,
+            focus,
+            demands,
+            omissions,
+            motion,
+            ..
+        } = parts;
+        let parts = FrameParts {
+            compiled,
+            viewport,
+            underlay: &sampled,
+            planes,
+            focus,
+            demands,
+            omissions,
+            motion,
+        };
+        self.resolve(now, parts, Some(original), limits)
+    }
+
+    fn resolve<A>(
+        &mut self,
+        now: Duration,
+        parts: FrameParts<'_, A>,
+        native_source: Option<&RgbRaster>,
         limits: RasterLimits,
     ) -> Result<StageFrame<A>, StageError> {
         if self.last_now.is_some_and(|old| now < old) {
@@ -420,6 +550,14 @@ impl PresentationDriver {
             planes,
             Some(&poses),
         )?;
+        // Sample the exact raster that the cell route sees, including positioned, clipped and
+        // ordered lower planes. Semantic foreground (including modals) still paints afterward.
+        if has_show_through(&compiled.node) {
+            let backdrop = Arc::new(pixels.clone());
+            let native = native_source
+                .map(|source| Arc::new(NativeBackdrop::new(viewport, source, planes, &placements)));
+            attach_stage_bake(&mut compiled.node, &backdrop, &native, area, 0, 0);
+        }
         let raster_cells = Arc::new(raster_cells);
         let mut cells = raster_cells.as_ref().clone();
         let paint = crate::paint(&compiled.node, &mut cells);
@@ -610,5 +748,98 @@ mod tests {
         let idle = crate::layout::layout_passes();
         assert_eq!(idle, 0);
         eprintln!("W7 LAYOUT RECEIPT: animated frame driver={driver} Context={context} total={}; settled due-permitted tick total={idle}",driver+context);
+    }
+
+    #[test]
+    fn resolve_frame_bakes_show_through_bodies_at_the_painted_origin() {
+        use crate::node::{FitIntent, ImageKey};
+        use crate::ui::element::pixel_image_keyed;
+
+        fn find_ps(node: &Node) -> Option<&Node> {
+            if node.pixel_source.is_some() {
+                return Some(node);
+            }
+            node.children.iter().find_map(find_ps)
+        }
+
+        let mut ui = UiRuntime::new(skins::SWISS_SIGNAL);
+        // A keyed show-through avatar, pushed two rows down so its origin is non-trivial
+        // (the shimmer is diagonal — a wrong `y` would step the pane→box seam).
+        let master = RgbaRaster::new(40, 12);
+        let body = pixel_image_keyed(Arc::new(master), (20, 6), ImageKey(1), FitIntent::Contain)
+            .show_through()
+            .key("avatar");
+        let tree = column::<()>()
+            .key("root")
+            .width(20)
+            .height(8)
+            .gap(0)
+            .padding(0)
+            .child(spacer().height(2).grow(0.))
+            .child(body);
+        let compiled = ui
+            .frame(
+                &tree,
+                UiEnvironment {
+                    width: 20,
+                    height: 8,
+                    motion: MotionPreference::None,
+                    ..Default::default()
+                },
+                Duration::ZERO,
+            )
+            .unwrap();
+        // A distinct-per-pixel underlay at half-block resolution (20 × 16).
+        let mut underlay = RgbRaster::new(20, 16);
+        for y in 0..16i32 {
+            for x in 0..20i32 {
+                underlay.set(x, y, (x as u8, y as u8, 7));
+            }
+        }
+        let mut d = PresentationDriver::new(PresentationOptions::default()).unwrap();
+        let frame = d
+            .resolve_frame(
+                Duration::ZERO,
+                FrameParts {
+                    compiled,
+                    viewport: (20, 8),
+                    underlay: &underlay,
+                    planes: &[],
+                    focus: None,
+                    demands: &[],
+                    omissions: &[],
+                    motion: MotionPreference::None,
+                },
+                RasterLimits {
+                    planes: 4,
+                    nodes: 256,
+                    pixels: 1 << 20,
+                },
+            )
+            .unwrap();
+
+        // The driver attached a StageBake carrying this frame's own underlay.
+        let mut root = frame.to_node();
+        let bake = find_ps(&root)
+            .and_then(|n| n.pixel_source.as_ref())
+            .and_then(|ps| ps.stage_bake.clone())
+            .expect("the driver attached a stage bake to the show-through body");
+        assert_eq!(
+            bake.underlay.get(3, 4),
+            Some((3, 4, 7)),
+            "the bake carries the frame's real underlay"
+        );
+
+        // Phase alignment — the load-bearing invariant: the origin the driver baked against
+        // must equal where the SESSION's own layout of the frame node places the box, or the
+        // pane→box seam steps. adapt() swaps the box's children but not its sized position.
+        crate::layout::compute_layout(&mut root, 20, 8).unwrap();
+        let laid = find_ps(&root).expect("the body survives layout");
+        assert_eq!(
+            bake.origin_cells,
+            (laid.computed_rect.x, laid.computed_rect.y),
+            "baked underlay origin must equal the box's painted origin",
+        );
+        assert_eq!(bake.origin_cells.1, 2, "the two-row offset is reflected");
     }
 }

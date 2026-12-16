@@ -295,6 +295,7 @@ impl FixedTimestep {
 /// In [`TimeSource::Real`] mode `advance` returns wall-clock time; in
 /// [`TimeSource::Fixed`] mode it returns an exact fixed-step time.
 #[derive(Debug)]
+#[non_exhaustive]
 pub enum TimeSource {
     Real(RealClock),
     Fixed(FixedStepClock),

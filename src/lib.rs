@@ -1,7 +1,8 @@
 //! A cell-framebuffer terminal UI engine with native history/live-region semantics.
 //!
-//! **Engineering alpha.** The Linux renderer and established C ABI subset have
-//! regression coverage; this is not a stable API or universal terminal promise.
+//! **1.0 — CORE surface frozen** (see `docs/RELEASE_CONTRACT.md` §2). Linux x86_64;
+//! the CORE Rust API and the C ABI (v1) are stable within 1.x. This is not a
+//! universal-terminal promise, and the experimental modules below are not frozen.
 //! Start with [`Context`], declarative [`Node`] content and [`Style`]. Layout,
 //! painting, [`Surface`], differential updates and ANSI compilation remain
 //! separate layers.
@@ -168,10 +169,11 @@ pub use input::{
 };
 pub use layout::{compute_layout, measure_wrapped, wrap_rich_text, wrap_text};
 pub use node::{
-    AlignItems, Dimension, FlexDirection, JustifyContent, LayoutStyle, Node, NodeKind, WrapMode,
+    AlignItems, BackgroundIntent, Dimension, FitIntent, FlexDirection, ImageKey, JustifyContent,
+    LayoutStyle, Node, NodeKind, WrapMode,
 };
 pub use numeric::{NumericEdit, NumericError, NumericField, NumericInput, NumericSchemaError};
-pub use painter::{paint, PaintContext};
+pub use painter::{paint, paint_over_backdrop, PaintContext};
 pub use particles::{Particle, ParticleSystem, Rng};
 pub use renderer::{
     AnchorState, FrameReport, InlineResizePolicy, InsertStrategy, ReanchorReport, RenderMode,
