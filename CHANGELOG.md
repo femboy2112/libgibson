@@ -16,7 +16,7 @@ no crates.io, PyPI, or Go module proxy upload.
 
 ## [Unreleased]
 
-## [1.0.0] — unreleased · GitHub release from `main` · name + date coordinator-settled at tag time
+## [1.0.0] — 2026-12-16 · GitHub release from `main` · "cron SIG0 0"
 
 The 1.0 line. The CORE Rust surface (RELEASE_CONTRACT §2) is **frozen**: a breaking CORE
 change now requires 2.0. The C ABI stays v1 (`GIBSON_ABI_VERSION` 1, 67 symbols); MSRV 1.85;
