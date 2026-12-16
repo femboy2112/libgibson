@@ -34,7 +34,14 @@ impl std::error::Error for UiError {}
 /// `input` is a snapshot supplied by the application each frame. Editing creates
 /// a new value for `on_edit`; the runtime never becomes the input's state owner.
 /// Inputs without `on_edit` still own editing keys/paste and remain unchanged.
+///
+/// This type is **produced by the library** (through [`Element`](super::element::Element)
+/// lowering, surfaced via [`InteractionMap`]); applications read it, they do not build it by
+/// struct literal. It is `#[non_exhaustive]` so that later fields — such as the deferred
+/// multi-line text-area routing (#444) — are additive, not breaking, for external consumers
+/// (settled at 1.0; see `docs/decisions/0006-v1.0-line.md`).
 #[derive(Clone)]
+#[non_exhaustive]
 pub struct Interaction<A> {
     pub key: Key,
     pub disabled: bool,
