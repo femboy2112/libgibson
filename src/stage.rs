@@ -102,10 +102,16 @@ fn map_tree<A: 'static, B: 'static>(element: Element<A>, map: Arc<dyn Fn(A) -> B
         layout: element.layout,
         effects: element.effects,
         source: element.source,
+        image_key: element.image_key,
+        image_fit: element.image_fit,
+        image_show_through: element.image_show_through,
+        background_inherit: element.background_inherit,
+        background_inherit_text: element.background_inherit_text,
     }
 }
 
 mod raster_plane;
+pub(crate) use raster_plane::NativeBackdrop;
 pub use raster_plane::{
     resolve_compiled_raster, resolve_raster, RasterAnchor, RasterError, RasterLimits,
     RasterPlacement, RasterPlane, ResolvedRaster,

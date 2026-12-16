@@ -1,4 +1,4 @@
-use crate::cell::{Cell, Glyph, Style};
+use crate::cell::{Cell, Color, Glyph, Style};
 use unicode_segmentation::UnicodeSegmentation;
 
 /// A 2D integer rectangle in cell coordinates.
@@ -208,6 +208,58 @@ impl Surface {
     /// suppressed entirely, so a wide glyph can never leak a continuation cell
     /// beyond a viewport/layer boundary. Continuation cells are never blitted
     /// directly; the lead's [`Surface::set_cell`] creates them.
+    /// Resolve a `keep_bg` ("over backdrop" / seam #146) cell against the destination
+    /// already at `(x, y)`. The `transparent` flag — not merely a `None` background — is
+    /// the discriminator (DEATH-TO-NORTON L1):
+    ///
+    /// * A TRANSPARENT destination (a `Stack`'s fresh scratch layer, where siblings
+    ///   composite separately) carries no background YET. Keep bg `None` and leave the
+    ///   flag set, so the inheritance rides down to the first real layer beneath.
+    /// * An OPAQUE destination is the resolution BOUNDARY. A real background is inherited.
+    ///   A `None` background on an opaque cell is an explicit terminal-default occluder
+    ///   (the root surface floor, or a region cleared to the terminal default): resolve to
+    ///   [`Color::Reset`] rather than riding past it into a deeper layer whose colour it
+    ///   must not borrow. Either way the flag is consumed, so no unresolved inherit can
+    ///   escape to the renderer.
+    ///
+    /// The same rule governs the blit path (`Stack` compositing) and direct text painting
+    /// ([`Surface::print_str_over_backdrop`]).
+    fn resolve_keep_bg_over_dst(&self, x: u16, y: u16, mut cell: Cell, defer_floor: bool) -> Cell {
+        let dst = self.get(x, y);
+        // "Not yet settled": a transparent scratch cell, OR a destination that is itself an
+        // unresolved `keep_bg` inherit (its own flag still set, no real background chosen).
+        // In both cases no background has been committed under this cell, so the inheritance
+        // must ride PAST it rather than borrow a colour that was never there. Treating a lower
+        // unresolved inherit as an opaque boundary would settle this glyph to `Color::Reset`
+        // the moment two inherited glyphs stacked in one scratch cell (DEATH-TO-NORTON L1,
+        // defect B): nested compositing would diverge from the flat path. An opaque,
+        // already-resolved cell (`keep_bg` clear) stays the resolution boundary — including
+        // the terminal-default floor, whose `None` background still resolves to `Color::Reset`.
+        let unsettled = dst.map(|d| d.transparent || d.keep_bg).unwrap_or(true);
+        // `defer_floor` is the over-backdrop STANDALONE PAINT mode (seam #146 render-path
+        // follow-on, leg a / [`Surface::print_str_over_backdrop`] via [`crate::paint_over_backdrop`]).
+        // A standalone surface (`Surface::new`) is an OPAQUE `Cell::default` floor that carries
+        // no real background of its own (`bg == None`); it is destined to be composited over a
+        // real stage by a later `raster()` blit. In that mode such a bare floor is NOT a
+        // resolution boundary: the inherit must ride the blit rather than settle to
+        // `Color::Reset` against a colour that was never there — which is what consumes the
+        // flag today and lands the glyph opaque over the stage. A real opaque background
+        // (`bg == Some`) still resolves now, so nested compositing *within* the standalone
+        // surface (e.g. text over a filled panel) is unchanged. Off by default, so the blit
+        // path and ordinary paint stay byte-identical.
+        let bare_floor = dst
+            .map(|d| !d.transparent && !d.keep_bg && d.style.bg.is_none())
+            .unwrap_or(false);
+        if unsettled || (defer_floor && bare_floor) {
+            cell.style.bg = None;
+            cell.keep_bg = true;
+        } else {
+            cell.style.bg = Some(dst.and_then(|d| d.style.bg).unwrap_or(Color::Reset));
+            cell.keep_bg = false;
+        }
+        cell
+    }
+
     pub fn blit_transparent_clipped(&mut self, src: &Surface, dx: i32, dy: i32, clip: Rect) {
         let clip = self.area().intersection(&clip);
         if clip.is_empty() {
@@ -239,18 +291,43 @@ impl Surface {
                     }
                     continue;
                 }
-                if c.glyph.display_width == 2 {
+                // A keep-dest-bg cell (seam #146 show-through) writes its glyph and
+                // foreground but inherits the destination cell's background, so a kitty
+                // placeholder body composites its straight alpha over whatever was already
+                // painted here (the shimmer underlay) rather than a flat fill. Every other
+                // cell is placed exactly as before.
+                //
+                // The flag is CONSUMED only once a real background is found under the cell.
+                // A `Stack` composites each child through its own fresh transparent scratch
+                // layer (see `paint_node`), so the first destination a show-through cell meets
+                // is usually that transparent layer, whose bg is `None` — the underlay lives on
+                // a sibling layer composited separately. If we cleared the flag there we would
+                // bake `None` (terminal-default black) and overwrite the underlay on the next
+                // composite. Instead, while the destination has no background we keep bg `None`
+                // AND leave the flag set, so the inheritance rides down through every
+                // transparent scratch layer and resolves against the first layer that actually
+                // carries a background — the composited underlay.
+                let cell = if c.keep_bg {
+                    // The blit is the compositing step (a `raster()`/`Stack` layer landing on
+                    // the real stage): resolve against whatever is actually beneath, never
+                    // defer. The standalone-paint floor deferral is a property of the paint
+                    // writers only (`defer_floor`), not of compositing.
+                    self.resolve_keep_bg_over_dst(tx, ty, c.clone(), false)
+                } else {
+                    c.clone()
+                };
+                if cell.glyph.display_width == 2 {
                     // Both halves must fit inside the clip; otherwise suppress.
                     let cont_x = tx.saturating_add(1);
                     let fits = tx.checked_add(1).is_some()
                         && clip.contains(cont_x, ty)
                         && self.contains_for_wide(cont_x, ty);
                     if fits {
-                        self.set_cell(tx, ty, c.clone());
+                        self.set_cell(tx, ty, cell);
                     }
                     continue;
                 }
-                self.set_cell(tx, ty, c.clone());
+                self.set_cell(tx, ty, cell);
             }
         }
     }
@@ -414,13 +491,57 @@ impl Surface {
         style: Style,
         max_width: Option<u16>,
     ) -> u16 {
-        self.print_str_clipped(x, y, text, style, max_width).0
+        self.print_str_clipped(x, y, text, style, max_width, false, false)
+            .0
+    }
+
+    /// Like [`print_str`](Self::print_str), but each printed glyph composites its
+    /// foreground over whatever background is already beneath it instead of carrying
+    /// an opaque cell background (the `keep_bg` / "over backdrop" intent, seam #146).
+    /// Used for ink that rides a stage/underlay — the text's own `style.bg` is dropped
+    /// and the compositor resolves the background at blit time. Returns columns advanced.
+    ///
+    /// `defer_floor` is the standalone-paint deferral (seam #146 render-path follow-on):
+    /// when true, an inherit painted onto a bare opaque floor (`Surface::new`, `bg == None`)
+    /// keeps its flag to resolve against a later `raster()` composite instead of settling to
+    /// `Color::Reset` here. See [`Surface::resolve_keep_bg_over_dst`].
+    pub(crate) fn print_str_over_backdrop(
+        &mut self,
+        x: u16,
+        y: u16,
+        text: &str,
+        style: Style,
+        max_width: Option<u16>,
+        defer_floor: bool,
+    ) -> u16 {
+        self.print_str_clipped(x, y, text, style, max_width, true, defer_floor)
+            .0
+    }
+
+    /// Places `cell` at `(x, y)` so its background rides whatever is already beneath it (the
+    /// `keep_bg` / "over backdrop" intent, seam #146) instead of its own opaque style
+    /// background. The per-cell twin of [`print_str_over_backdrop`](Self::print_str_over_backdrop),
+    /// for painters that build their own glyph cells (the text input). The resolution rule is
+    /// identical: a transparent — or itself still-unresolved — destination keeps the flag for a
+    /// later composite; an opaque, settled one resolves now. `defer_floor` additionally keeps
+    /// the flag over a bare opaque floor for the standalone-paint mode (see
+    /// [`Surface::print_str_over_backdrop`]). Returns whether the cell was placed.
+    pub(crate) fn set_cell_over_backdrop(
+        &mut self,
+        x: u16,
+        y: u16,
+        cell: Cell,
+        defer_floor: bool,
+    ) -> bool {
+        let resolved = self.resolve_keep_bg_over_dst(x, y, cell, defer_floor);
+        self.set_cell(x, y, resolved)
     }
 
     /// [`print_str`](Self::print_str), also reporting whether the text was cut short (a line
     /// break, or a glyph that did not fit) rather than printed to its end. A caller laying
     /// several spans on one row must stop at a cut span: continuing would paint a later span
     /// into the columns the cut text gave up.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn print_str_clipped(
         &mut self,
         x: u16,
@@ -428,6 +549,8 @@ impl Surface {
         text: &str,
         style: Style,
         max_width: Option<u16>,
+        keep_bg: bool,
+        defer_floor: bool,
     ) -> (u16, bool) {
         if y >= self.height || x >= self.width {
             return (0, !text.is_empty());
@@ -472,7 +595,18 @@ impl Surface {
                 break;
             }
 
-            let cell = Cell::new(glyph, style);
+            let base = Cell::new(glyph, style);
+            let cell = if keep_bg {
+                // Ink over a backdrop: resolve the inherited background against whatever
+                // this surface already holds here. An opaque parent fill resolves now; a
+                // transparent layer keeps the flag to resolve on a later composite — the
+                // same rule as the blit path. In standalone-paint mode (`defer_floor`) a bare
+                // opaque floor also keeps the flag, so a grammar painted into `Surface::new`
+                // rides the stage of a later `raster()` rather than settling here.
+                self.resolve_keep_bg_over_dst(curr_x, y, base, defer_floor)
+            } else {
+                base
+            };
             self.set_cell(curr_x, y, cell);
             curr_x += w;
         }
@@ -574,6 +708,54 @@ mod tests {
         assert_eq!(surface.get(1, 0).unwrap().glyph.grapheme.as_str(), "h");
         assert_eq!(surface.get(5, 0).unwrap().glyph.grapheme.as_str(), "o");
         assert_eq!(surface.get(6, 0).unwrap().glyph.grapheme.as_str(), " ");
+    }
+
+    #[test]
+    fn keep_bg_resolves_over_a_background_and_propagates_through_a_transparent_layer() {
+        // Seam #146 show-through: a keep_bg placeholder cell inherits the destination's
+        // background, but ONLY once it meets a real one. Over a transparent scratch layer
+        // (what a Stack hands each child) it must keep bg `None` and leave the flag set, so
+        // the inheritance survives to the next composite instead of baking black.
+        use crate::cell::Color;
+        let shimmer = Color::Rgb(20, 11, 30);
+
+        let mut src = Surface::new_transparent(1, 1);
+        let mut ph = Cell::new(Glyph::new("X"), Style::new().fg(Color::Rgb(1, 2, 3)));
+        ph.keep_bg = true;
+        src.set_cell(0, 0, ph);
+
+        // (a) Over a destination that carries a background: inherit it, consume the flag.
+        let mut colored = Surface::new(1, 1);
+        colored.set_cell(0, 0, Cell::space(Style::new().bg(shimmer)));
+        colored.blit_transparent_clipped(&src, 0, 0, colored.area());
+        let got = colored.get(0, 0).unwrap();
+        assert_eq!(got.glyph.grapheme.as_str(), "X");
+        assert_eq!(got.style.fg, Some(Color::Rgb(1, 2, 3)));
+        assert_eq!(got.style.bg, Some(shimmer), "keep_bg inherits the real bg");
+        assert!(!got.keep_bg, "flag consumed once a real bg was found");
+
+        // (b) Over a transparent scratch layer: no bg yet, so keep `None` and KEEP the flag.
+        let mut scratch = Surface::new_transparent(1, 1);
+        scratch.blit_transparent_clipped(&src, 0, 0, scratch.area());
+        let mid = scratch.get(0, 0).unwrap();
+        assert_eq!(mid.glyph.grapheme.as_str(), "X");
+        assert_eq!(
+            mid.style.bg, None,
+            "nothing to inherit on a transparent layer"
+        );
+        assert!(mid.keep_bg, "flag must survive a transparent scratch layer");
+
+        // (c) Composite that scratch onto the real underlay: now it resolves.
+        let mut under = Surface::new(1, 1);
+        under.set_cell(0, 0, Cell::space(Style::new().bg(shimmer)));
+        under.blit_transparent_clipped(&scratch, 0, 0, under.area());
+        let out = under.get(0, 0).unwrap();
+        assert_eq!(
+            out.style.bg,
+            Some(shimmer),
+            "inheritance lands on the underlay"
+        );
+        assert!(!out.keep_bg);
     }
 
     #[test]
