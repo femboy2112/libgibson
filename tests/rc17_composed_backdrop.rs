@@ -171,11 +171,12 @@ fn moved_lower_plane_appears_through_figure_and_margin() {
 
 #[test]
 fn cell_routes_composite_the_master_over_the_resolved_backdrop() {
-    let high_dpi = PhysicalMetrics::from_window_size((80 * VIEWPORT.0, 120 * VIEWPORT.1), VIEWPORT);
     let stage = stage_frame(Some(-3));
     let origin = stage.snapshot.keys[&Key::named("body")]
         .layout_rect
         .unwrap();
+    // The cell-fallback routes (no usable pixel placement) composite the master over the resolved
+    // backdrop in cells.
     for (capability, metrics, expected) in [
         (
             Capability::Unsupported,
@@ -186,11 +187,6 @@ fn cell_routes_composite_the_master_over_the_resolved_backdrop() {
             Capability::Supported,
             None,
             BoxRoute::PlanFallback(BoxFallback::NoMetrics),
-        ),
-        (
-            Capability::Supported,
-            Some(high_dpi),
-            BoxRoute::PlanFallback(BoxFallback::Refused),
         ),
     ] {
         let mut root = stage.to_node();
@@ -224,4 +220,39 @@ fn cell_routes_composite_the_master_over_the_resolved_backdrop() {
             assert_eq!(cell.style.bg, color, "{expected:?}, cell ({x}, {y})");
         }
     }
+
+    // Finding F3 (pre-existing at the pin, adjudicated 2026-12-16 by two independent adversarial
+    // bearings). With Supported capability and usable metrics — even an extreme high-DPI viewport —
+    // a keyed show-through body is NOT refused: `bounded_size` caps the baked raster to
+    // `<= max_upload_bytes` (4 MiB) regardless of the desired pixel box, and `ImageCache::ensure` is
+    // the final raw-byte gate on every path, so the engine admits a *bound-to-fit* opaque passthrough
+    // bake instead of refusing. `BoxFallback::Refused` is structurally unreachable for a fresh adapter
+    // + single bound-to-fit box (its only trigger on this path is a placeholder cell box
+    // > MAX_PLACEHOLDER_DIM = 297, impossible in a 24x10 viewport). The earlier `PlanFallback(Refused)`
+    // expectation was stale/aspirational; bound-to-fit is the correct, safe behavior. See the F3 note
+    // in docs/design/v1.0-seam-extraction.md.
+    let high_dpi = PhysicalMetrics::from_window_size((80 * VIEWPORT.0, 120 * VIEWPORT.1), VIEWPORT);
+    let mut root = stage.to_node();
+    let mut adapter = TerminalGraphicsAdapter::new();
+    adapter.set_telemetry_enabled(true);
+    adapter.set_physical_metrics(Some(high_dpi));
+    let report = adapter.adapt(
+        &mut root,
+        Capability::Supported,
+        ColorDepth::TrueColor,
+        false,
+        |_| None,
+    );
+    assert!(
+        matches!(report.boxes.as_slice(), [BoxRoute::Pixels { .. }]),
+        "high-DPI keyed show-through body is admitted bound-to-fit, not refused (F3): {:?}",
+        report.boxes
+    );
+    assert!(
+        !adapter.take_graphics().is_empty(),
+        "the bound-to-fit passthrough bake is uploaded"
+    );
+    let telemetry = adapter.telemetry().unwrap();
+    assert_eq!(telemetry.bake_calls, 1, "one full-box passthrough bake");
+    assert_eq!(telemetry.uploads, 1);
 }
