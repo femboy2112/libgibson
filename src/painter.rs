@@ -3,8 +3,8 @@ use crate::input::{editor_cell_width, editor_cells, scroll_to_cursor};
 use crate::layout::{wrap_rich_text, wrap_text};
 use crate::node::{Node, NodeKind};
 use crate::surface::{Rect, Surface};
+use crate::text::display_width;
 use unicode_segmentation::UnicodeSegmentation;
-use unicode_width::UnicodeWidthStr;
 
 /// Context maintained during painting traversal.
 #[derive(Debug, Default)]
@@ -288,7 +288,7 @@ fn paint_node_contents(
             if rect.height > 0 && rect.width > 0 {
                 let y = rect.y;
                 if let Some(t) = title {
-                    let title_w = UnicodeWidthStr::width(t.as_str()) as u16;
+                    let title_w = display_width(t.as_str()) as u16;
                     if rect.width >= title_w + 6 {
                         for x in rect.x..(rect.x + 3) {
                             surface.set_cell(x, y, Cell::new(Glyph::new("─"), *style));

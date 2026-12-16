@@ -477,7 +477,7 @@ impl Span {
     }
 
     pub fn display_width(&self) -> usize {
-        UnicodeWidthStr::width(self.text.as_str())
+        crate::text::display_width(self.text.as_str())
     }
 }
 
