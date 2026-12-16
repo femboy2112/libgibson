@@ -295,16 +295,8 @@ fn convert_style(ls: &LayoutStyle) -> taffy::style::Style {
 fn unbreakable_width(line: &str, wrap: WrapMode) -> u16 {
     let w = match wrap {
         WrapMode::NoWrap => display_width(line),
-        WrapMode::CharWrap => line
-            .graphemes(true)
-            .map(display_width)
-            .max()
-            .unwrap_or(0),
-        WrapMode::WordWrap => line
-            .split(' ')
-            .map(display_width)
-            .max()
-            .unwrap_or(0),
+        WrapMode::CharWrap => line.graphemes(true).map(display_width).max().unwrap_or(0),
+        WrapMode::WordWrap => line.split(' ').map(display_width).max().unwrap_or(0),
     };
     u16::try_from(w).unwrap_or(u16::MAX)
 }
@@ -705,7 +697,10 @@ mod tests {
         // CharWrap min-content is the widest single grapheme cluster (1 here).
         assert_eq!(unbreakable_width("\u{644}\u{627}|", WrapMode::CharWrap), 1);
         // alef-ZWJ-lamed| : (1) + (1) + '|' (1) = 3 columns, not the joined 2.
-        assert_eq!(unbreakable_width("\u{5D0}\u{200D}\u{5DC}|", WrapMode::NoWrap), 3);
+        assert_eq!(
+            unbreakable_width("\u{5D0}\u{200D}\u{5DC}|", WrapMode::NoWrap),
+            3
+        );
         // The common ASCII / CJK paths are unchanged by the shared measure.
         assert_eq!(unbreakable_width("hello", WrapMode::NoWrap), 5);
         assert_eq!(unbreakable_width("日本", WrapMode::NoWrap), 4);
