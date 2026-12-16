@@ -16,7 +16,6 @@ use gibson::context::Context;
 use gibson::renderer::RenderMode;
 use gibson::{Node, Style};
 use unicode_segmentation::UnicodeSegmentation;
-use unicode_width::UnicodeWidthStr;
 
 const FAMILY: &str = "\u{1F468}\u{200D}\u{1F469}\u{200D}\u{1F467}\u{200D}\u{1F466}";
 
@@ -49,10 +48,16 @@ fn assert_grapheme_safe(s: &str, w: u16) {
         bounds.contains(&body.len()),
         "{s:?}@{w}: cut inside a grapheme cluster -> {out:?}"
     );
+    // Measure the clipped output by the engine's painted-column metric — the same measure `clip`
+    // budgets by and the renderer advances by (per grapheme cluster, capped at two columns; #351).
+    // The `unicode-width` crate's uncapped whole-string width is a different metric (it over-counts a
+    // multi-consonant Indic conjunct like "क्षि", which the engine paints in two cells), so it is not
+    // the right yardstick for "fits in w painted columns". See finding F4 in
+    // docs/design/v1.0-seam-extraction.md.
     assert!(
-        out.width() <= w as usize,
-        "{s:?}@{w}: {out:?} is {} columns",
-        out.width()
+        gibson::text::display_width(&out) <= w as usize,
+        "{s:?}@{w}: {out:?} is {} painted columns",
+        gibson::text::display_width(&out)
     );
 }
 
