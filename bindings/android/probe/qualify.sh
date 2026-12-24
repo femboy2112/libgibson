@@ -6,50 +6,54 @@ cd "$(dirname "$0")/../../.."
 : "${CARGO_TARGET_DIR:?Set an external, designated Cargo cache}"
 : "${ANDROID_NDK_HOME:?Set the qualified Android NDK directory}"
 : "${GIBSON_PROBE_OUT:?Output directory outside the checkout}"
-api="${GIBSON_ANDROID_API:-24}"
-target=aarch64-linux-android
 host=x86_64-unknown-linux-gnu
 toolchain="$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64"
-clang="$toolchain/bin/${target}${api}-clang"
 readelf="$toolchain/bin/llvm-readelf"
 nm="$toolchain/bin/llvm-nm"
 probe=bindings/android/probe
 mkdir -p "$GIBSON_PROBE_OUT"/{android,host,classes,jni-header}
 out="$(cd "$GIBSON_PROBE_OUT" && pwd)"
-export CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER="$clang"
-cargo build --locked --offline --lib --no-default-features --target "$target"
-cargo build --locked --offline --lib --no-default-features --target "$host"
-
-android_lib="$CARGO_TARGET_DIR/$target/debug/libgibson.so"
-host_lib="$CARGO_TARGET_DIR/$host/debug/libgibson.so"
-cp "$android_lib" "$out/android/libgibson.so"
-cp "$host_lib" "$out/host/libgibson.so"
-ln -sfn libgibson.so "$out/host/libgibson.so.1"
-
-# Link the exact headless C ABI, not private Rust symbols. Strict DT_NEEDED checks.
-"$clang" -std=c11 -Wall -Wextra -Werror -fPIC -shared -fvisibility=hidden \
-    -Iinclude "$probe/frame_probe.c" "$probe/jni_probe.c" \
-    -L"$out/android" -lgibson -Wl,-z,defs -Wl,-z,max-page-size=16384 \
-    -Wl,-soname,libgibson_android_probe.so -o "$out/android/libgibson_android_probe.so"
-
-"$readelf" -h "$out/android/libgibson.so" | grep -q 'Machine:.*AArch64'
-"$readelf" -d "$out/android/libgibson.so" | grep -F 'Library soname: [libgibson.so]'
-"$readelf" -d "$out/android/libgibson_android_probe.so" | grep -F 'Shared library: [libgibson.so]'
-if "$readelf" -d "$out/android/libgibson_android_probe.so" | grep -F 'libgibson.so.1'; then
-    echo 'FAIL: Linux SONAME dependency in Android probe' >&2; exit 1
-fi
-"$readelf" -d "$out/host/libgibson.so" | grep -F 'Library soname: [libgibson.so.1]'
+export CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER="$toolchain/bin/aarch64-linux-android24-clang"
+export CARGO_TARGET_X86_64_LINUX_ANDROID_LINKER="$toolchain/bin/x86_64-linux-android24-clang"
 grep -v '^#' abi/gibson-abi-v1.symbols | grep '^gibson_' | sort > "$out/expected-symbols.txt"
-"$nm" --dynamic --defined-only "$out/android/libgibson.so" | awk '{print $NF}' | grep '^gibson_' | sort > "$out/runtime-symbols.txt"
-diff -u "$out/expected-symbols.txt" "$out/runtime-symbols.txt"
-echo "ABI symbols: $(wc -l < "$out/runtime-symbols.txt") exact match"
-"$nm" --dynamic --defined-only "$out/android/libgibson_android_probe.so" | grep 'Java_org_libgibson_probe_GibsonProbe_nativeFrame'
-for lib in "$out/android/"*.so; do
-    "$readelf" -lW "$lib" | awk '/LOAD / {
-        count++; print; if ($NF != "0x4000" && $NF != "0x10000") bad=1
-    } END { if (!count || bad) exit 1 }'
-done
-echo '16 KB ELF LOAD alignment: PASS (not APK zip alignment or device runtime)'
+
+qualify_android() {
+    local abi="$1" target="$2" machine="$3" dest="$out/android/$1"
+    local clang="$toolchain/bin/${target}24-clang"
+    mkdir -p "$dest"
+    cargo build --locked --offline --lib --no-default-features --target "$target"
+    cp "$CARGO_TARGET_DIR/$target/debug/libgibson.so" "$dest/libgibson.so"
+
+    # Link the exact headless C ABI against the matching target.
+    "$clang" -std=c11 -Wall -Wextra -Werror -fPIC -shared -fvisibility=hidden \
+        -Iinclude "$probe/frame_probe.c" "$probe/jni_probe.c" \
+        -L"$dest" -lgibson -Wl,-z,defs -Wl,-z,max-page-size=16384 \
+        -Wl,-soname,libgibson_android_probe.so -o "$dest/libgibson_android_probe.so"
+
+    "$readelf" -d "$dest/libgibson.so" | grep -F 'Library soname: [libgibson.so]'
+    "$readelf" -d "$dest/libgibson_android_probe.so" | grep -F 'Shared library: [libgibson.so]'
+    if "$readelf" -d "$dest/libgibson_android_probe.so" | grep -F 'libgibson.so.1'; then
+        echo 'FAIL: Linux SONAME dependency in Android probe' >&2; exit 1
+    fi
+    "$nm" --dynamic --defined-only "$dest/libgibson.so" | awk '{print $NF}' | grep '^gibson_' | sort > "$dest/runtime-symbols.txt"
+    diff -u "$out/expected-symbols.txt" "$dest/runtime-symbols.txt"
+    "$nm" --dynamic --defined-only "$dest/libgibson_android_probe.so" | grep 'Java_org_libgibson_probe_GibsonProbe_nativeFrame$'
+    for lib in "$dest/"*.so; do
+        "$readelf" -h "$lib" | grep "Machine:.*$machine"
+        "$readelf" -lW "$lib" | awk '/LOAD / {
+            count++; print; if ($NF != "0x4000" && $NF != "0x10000") bad=1
+        } END { if (!count || bad) exit 1 }'
+    done
+    echo "$abi: $(wc -l < "$dest/runtime-symbols.txt") exact ABI symbols, 16 KB ELF LOAD alignment PASS"
+    (cd "$dest" && sha256sum ./*.so)
+}
+
+qualify_android arm64-v8a aarch64-linux-android AArch64
+qualify_android x86_64 x86_64-linux-android 'X86-64'
+cargo build --locked --offline --lib --no-default-features --target "$host"
+cp "$CARGO_TARGET_DIR/$host/debug/libgibson.so" "$out/host/libgibson.so"
+ln -sfn libgibson.so "$out/host/libgibson.so.1"
+"$readelf" -d "$out/host/libgibson.so" | grep -F 'Library soname: [libgibson.so.1]'
 
 # Host JVM proof using the same native code. Copy only JNI declarations, not
 # Android sysroot headers, into the host compiler include path.
@@ -66,5 +70,3 @@ else
 fi
 LD_LIBRARY_PATH="$out/host" java -Xcheck:jni -Djava.library.path="$out/host" \
     -cp "$out/classes" org.libgibson.probe.ProbeTest
-echo 'Artifact hashes (local, not repo binaries):'
-(cd "$out/android" && sha256sum ./*.so)

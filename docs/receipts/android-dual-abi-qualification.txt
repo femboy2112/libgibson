@@ -1,0 +1,38 @@
+LibGibson dual-ABI Android probe, isolated Linux x86_64 build slot.
+Starting probe: 90e1a3bb0b2ab25f537e2f60624e3ae05a678810.
+Starting main: 21d84b27d1f7e39e785157447393433b8de018ea (ancestor).
+Operating instructions: AGENTS.md, bindings/android/probe/README.md.
+Cargo.lock SHA256: 55fa9f6436a592ddec6988cfdf6a8e3f9be0a6dc20c1b0a509865e346934ea39.
+Rust/cargo 1.85.1, both Android target stds. NDK r30 / 30.0.16248370.
+Android Platform 36 r02, Build Tools 36.0.0, OpenJDK 21.0.13, Python 3.12.14.
+NDK, platform and build-tools archives passed the SHA256 values in the original
+android-headless-bringup receipt. Cargo populated its lock-verified registry before
+building --locked --offline. Builds ran under an exclusive local file lock.
+
+Acceptance, executed sequentially with external build and output directories:
+- bash bindings/android/probe/qualify.sh: exit 0. API 24 aarch64-linux-android
+  and x86_64-linux-android, expected ELF machine and SONAME/DT_NEEDED, exactly
+  67 existing ABI exports each, 16 KiB ELF LOADs and JNI symbol qualified.
+  Host Linux SONAME libgibson.so.1 and Java -Xcheck:jni proof passed.
+- cargo test --locked --offline --no-default-features --test ffi_abi_layout_freeze
+  --test ffi_bulk_readback_edges --test ffi_cell_grid_parity --test ffi_capture_drain
+  --test ffi_push_event --test ffi_key_kind --test ffi_cell_readback:
+  exit 0, 52 passed across seven targets.
+- bash bindings/android/probe/package-demo.sh: exit 0. API 24/36, no requested
+  permissions, native extraction and backup disabled. Debug signatures v2/v3
+  verified. zipalign -c -P 16 4 and independent ZIP/ELF verifier passed.
+- Host proof covers Unicode cluster readback, RGB, styles, wide continuation,
+  bounds, recreation, malformed length and malformed UTF-8.
+- Independent packaging mutants all rejected. Copy the four native ZIP entries
+  into a disposable archive via Python zipfile. Omit one arm64-v8a library,
+  DEFLATE it, or replace its payload with the same-name x86_64 library; in each
+  case run zipalign -P 16 -f 4 followed by verify-apk-layout.py. Observed outputs:
+  "incorrect native entry set", "compressed native entry", "wrong ELF machine".
+- Local signed APK SHA256:
+  c0f91cce0c936274e23af47e33ff644f23201a99205ff8abd6a6f60bedaf8da0.
+  Debug key and archive timestamps affect APK hash; no APK or key committed.
+
+HOLD: Android ABI layout at runtime, emulator and physical handset installation,
+Canvas/font rendering, rotation/process death, performance and battery.
+A verdict-changing next probe is complete frame-byte and rendered-output comparison
+on x86_64 emulator and ARM64 handset, including 4/16 KiB page-size variants.

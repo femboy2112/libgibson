@@ -11,15 +11,26 @@ probe=bindings/android/probe
 app="$probe/android-app"
 mkdir -p "$out/app-classes" "$out/dex" "$out/apk-libs"
 ndkbin="$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin"
-# These libraries are the just-qualified ARM64 outputs, not host libraries.
-test -s "$out/android/libgibson.so"
-test -s "$out/android/libgibson_android_probe.so"
-for library in libgibson.so libgibson_android_probe.so; do
-    "$ndkbin/llvm-strip" --strip-debug -o "$out/apk-libs/$library" "$out/android/$library"
-    "$ndkbin/llvm-readelf" -lW "$out/apk-libs/$library" | awk '/LOAD / {count++; if ($NF != "0x4000" && $NF != "0x10000") bad=1} END {if (!count || bad) exit 1}'
+# Reject swapped, missing or unaligned inputs before packaging either ABI.
+for abi in arm64-v8a x86_64; do
+    case "$abi" in
+        arm64-v8a) machine=AArch64 ;;
+        x86_64) machine=X86-64 ;;
+    esac
+    dest="$out/apk-libs/$abi"
+    mkdir -p "$dest"
+    for library in libgibson.so libgibson_android_probe.so; do
+        source="$out/android/$abi/$library"
+        test -s "$source"
+        "$ndkbin/llvm-readelf" -h "$source" | grep "Machine:.*$machine"
+        "$ndkbin/llvm-strip" --strip-debug -o "$dest/$library" "$source"
+        "$ndkbin/llvm-readelf" -lW "$dest/$library" | awk '/LOAD / { count++; if ($NF != "0x4000" && $NF != "0x10000") bad=1 } END { if (!count || bad) exit 1 }'
+    done
+    "$ndkbin/llvm-readelf" -d "$dest/libgibson.so" | grep -F 'Library soname: [libgibson.so]'
+    "$ndkbin/llvm-readelf" -d "$dest/libgibson_android_probe.so" | grep -F 'Shared library: [libgibson.so]'
+    "$ndkbin/llvm-nm" --dynamic --defined-only "$dest/libgibson.so" | awk '{print $NF}' | grep '^gibson_' | sort > "$dest/apk-symbols.txt"
+    diff -u "$out/expected-symbols.txt" "$dest/apk-symbols.txt"
 done
-"$ndkbin/llvm-nm" --dynamic --defined-only "$out/apk-libs/libgibson.so" | awk '{print $NF}' | grep '^gibson_' | sort > "$out/apk-symbols.txt"
-diff -u "$out/expected-symbols.txt" "$out/apk-symbols.txt"
 if command -v javac >/dev/null; then
     javac -source 8 -target 8 -bootclasspath "$ANDROID_PLATFORM_JAR" -d "$out/app-classes" \
         "$probe/src/org/libgibson/probe/GibsonProbe.java" "$app/src/org/libgibson/probe/ProbeActivity.java"
@@ -43,8 +54,10 @@ import pathlib, sys, zipfile
 out=pathlib.Path(sys.argv[1])
 with zipfile.ZipFile(out/"probe-unsigned.apk","a") as z:
     z.write(out/"dex/classes.dex","classes.dex",compress_type=zipfile.ZIP_DEFLATED)
-    for p in sorted((out/"apk-libs").glob("*.so")):
-        z.write(p,"lib/arm64-v8a/"+p.name,compress_type=zipfile.ZIP_STORED)
+    for abi in ("arm64-v8a", "x86_64"):
+        for library in ("libgibson.so", "libgibson_android_probe.so"):
+            p = out / "apk-libs" / abi / library
+            z.write(p, f"lib/{abi}/{library}", compress_type=zipfile.ZIP_STORED)
 PY
 "$ANDROID_BUILD_TOOLS/zipalign" -P 16 -f 4 "$out/probe-unsigned.apk" "$out/probe-aligned.apk"
 # Use only a disposable local debug key (public debug password), never a release identity.
@@ -55,10 +68,11 @@ if [ ! -f "$out/demo-debug.jks" ]; then
         -keyalg RSA -keysize 2048 -validity 365 -dname 'CN=Gibson Probe Debug' >/dev/null 2>&1
 fi
 "$ANDROID_BUILD_TOOLS/apksigner" sign --ks "$out/demo-debug.jks" --ks-key-alias gibson-probe-debug \
-    --ks-pass pass:android --key-pass pass:android --out "$out/gibson-headless-arm64-debug.apk" "$out/probe-aligned.apk"
-"$ANDROID_BUILD_TOOLS/apksigner" verify --verbose "$out/gibson-headless-arm64-debug.apk"
-"$ANDROID_BUILD_TOOLS/zipalign" -c -P 16 4 "$out/gibson-headless-arm64-debug.apk"
+    --ks-pass pass:android --key-pass pass:android --out "$out/gibson-headless-dual-abi-debug.apk" "$out/probe-aligned.apk"
+"$ANDROID_BUILD_TOOLS/apksigner" verify --verbose "$out/gibson-headless-dual-abi-debug.apk"
+"$ANDROID_BUILD_TOOLS/zipalign" -c -P 16 4 "$out/gibson-headless-dual-abi-debug.apk"
 echo "APK 16 KB zip alignment: PASS"
-"$ANDROID_BUILD_TOOLS/aapt2" dump permissions "$out/gibson-headless-arm64-debug.apk"
-"$ANDROID_BUILD_TOOLS/aapt2" dump badging "$out/gibson-headless-arm64-debug.apk" | grep -E '^(package:|sdkVersion:|targetSdkVersion:|native-code:)'
-(cd "$out" && sha256sum gibson-headless-arm64-debug.apk)
+python3 "$probe/verify-apk-layout.py" "$out/gibson-headless-dual-abi-debug.apk"
+"$ANDROID_BUILD_TOOLS/aapt2" dump permissions "$out/gibson-headless-dual-abi-debug.apk"
+"$ANDROID_BUILD_TOOLS/aapt2" dump badging "$out/gibson-headless-dual-abi-debug.apk" | grep -E '^(package:|sdkVersion:|targetSdkVersion:|native-code:)'
+(cd "$out" && sha256sum gibson-headless-dual-abi-debug.apk)
