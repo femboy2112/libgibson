@@ -1,0 +1,84 @@
+Android headless bring-up — 2026-12-24; isolated cloud Linux x86_64, single serialized local build lock.
+Source code base 21d84b27d1f7e39e785157447393433b8de018ea (public archive SHA256 fa99caff5c81cdb5e86c09cf53f6aaf765cd2d57616ab2bdcbbb427a82020256); parent proposal branch adds documentation only.
+Rust 1.85.1 (4eb161250 2025-03-15), cargo 1.85.1, Android std aarch64-linux-android; official archive SHA256 checks passed. NDK r30 / 30.0.16248370 official SHA1 verified (5107f898313790e449e87eee2183d9a20602dee9); downloaded SHA256 753611f410d002cfcd3f3dc2ef49aad532089d3180b436c060a90bf0fcb64df2.
+API 24 clang cross-link. SDK platform android-36 r02 SHA256 37607369a28c5b640b3a7998868d45898ebcb777565a0e85f9acf36f29631d2e, Build Tools 36.0.0 SHA256 5d9ac77fb6ff43d9da518a337b4fcf8f9097113df531d99ccefe80ef7ce8250b; official repository metadata SHA1 verified. OpenJDK 21.0.13.1 runtime with compiler module.
+Baseline cargo network retrieval failed TLS certificate chain; did not disable verification. Downloaded 148 Cargo.lock registry archives via TLS-verified curl, verified every SHA256 against lock, staged source replacement and built --locked --offline.
+Unmodified baseline built Android ARM64; ELF erroneously had Linux libgibson.so.1 SONAME, because build-script cfg sees host OS. Target OS via Cargo env fixed it.
+Initial Java compilation needed source/target 8 fallback because JRE compiler lacks --release 8; Android platform stub lambda metafactory unavailable with bootclasspath; replaced Activity lambdas by explicit anonymous classes. Final package compiled with deprecated fallback inset API warnings (API compatibility fallback).
+Gate commands: bash bindings/android/probe/qualify.sh (exit 0); cargo test --locked --offline --no-default-features --test ffi_abi_layout_freeze --test ffi_bulk_readback_edges --test ffi_cell_grid_parity --test ffi_capture_drain --test ffi_push_event --test ffi_key_kind --test ffi_cell_readback (exit 0, 52 passed, 0 failed/ignored); bash bindings/android/probe/package-demo.sh (exit 0).
+Actual local package manifest inspected: minSdkVersion=24 targetSdkVersion=36 debug=true allowBackup=false extractNativeLibs=false no requested permissions. ARM64 libs ZIP_STORED. Debug signer only; APK not committed.
+Not run: full release suite, Android emulator/handset installation/launch, Android Canvas visual or input lifecycle, ABI struct layout on Android runtime, performance or battery. No release/platform support claim.
+
+Cross-build and host JNI outputs:
+    Finished `dev` profile [unoptimized + debuginfo] target(s) in 0.09s
+    Finished `dev` profile [unoptimized + debuginfo] target(s) in 0.07s
+  0x000000000000000e (SONAME)       Library soname: [libgibson.so]
+  0x0000000000000001 (NEEDED)       Shared library: [libgibson.so]
+  0x000000000000000e (SONAME)       Library soname: [libgibson.so.1]
+ABI symbols: 67 exact match
+0000000000001394 T Java_org_libgibson_probe_GibsonProbe_nativeFrame
+  LOAD           0x000000 0x0000000000000000 0x0000000000000000 0x389db0 0x389db0 R E 0x4000
+  LOAD           0x389db0 0x000000000038ddb0 0x000000000038ddb0 0x014838 0x015250 RW  0x4000
+  LOAD           0x39e5f0 0x00000000003a65f0 0x00000000003a65f0 0x0002c8 0x000cb8 RW  0x4000
+  LOAD           0x000000 0x0000000000000000 0x0000000000000000 0x0016e0 0x0016e0 R E 0x4000
+  LOAD           0x0016e0 0x00000000000056e0 0x00000000000056e0 0x000258 0x000920 RW  0x4000
+16 KB ELF LOAD alignment: PASS (not APK zip alignment or device runtime)
+JNI headless frame, Unicode, RGB, injected input, bounds, recreate: PASS
+Artifact hashes (local, not repo binaries):
+aaa353bfc17ba40bdbace05d04dd69535a4f7f726f31e4b8da09e288177db4cb  ./libgibson.so
+e5695498487d5281de76c98a732bbf0ab1b42950dbd15ec44af9e0392fb08627  ./libgibson_android_probe.so
+
+Selected Linux regression summaries:
+running 7 tests
+test result: ok. 7 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+running 5 tests
+test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+running 13 tests
+test result: ok. 13 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+running 5 tests
+test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+running 4 tests
+test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+running 8 tests
+test result: ok. 8 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.34s
+running 10 tests
+test result: ok. 10 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.20s
+
+APK packaging outputs:
+warning: [options] source value 8 is obsolete and will be removed in a future release
+warning: [options] target value 8 is obsolete and will be removed in a future release
+warning: [options] To suppress warnings about obsolete options, use -Xlint:-options.
+Note: bindings/android/probe/android-app/src/org/libgibson/probe/ProbeActivity.java uses or overrides a deprecated API.
+Note: Recompile with -Xlint:deprecation for details.
+3 warnings
+Verifies
+Verified using v1 scheme (JAR signing): false
+Verified using v2 scheme (APK Signature Scheme v2): true
+Verified using v3 scheme (APK Signature Scheme v3): true
+Verified using v3.1 scheme (APK Signature Scheme v3.1): false
+Verified using v4 scheme (APK Signature Scheme v4): false
+Verified for SourceStamp: false
+Number of signers: 1
+APK 16 KB zip alignment: PASS
+package: org.libgibson.probe
+package: name='org.libgibson.probe' versionCode='1' versionName='0.1-dev' platformBuildVersionName='16' platformBuildVersionCode='36' compileSdkVersion='36' compileSdkVersionCodename='16'
+targetSdkVersion:'36'
+native-code: 'arm64-v8a'
+fce4a4fdeb341bc5472e65d1e9a094f7d044d7f1de911d8535c8516a664d9da7  gibson-headless-arm64-debug.apk
+
+Exact SHA256 build/probe inputs:
+55fa9f6436a592ddec6988cfdf6a8e3f9be0a6dc20c1b0a509865e346934ea39  Cargo.lock
+69468b503fd0dbab53169f31466241114e42e6d37ef46ef444a8538279bc5a3d  Cargo.toml
+8f27f17919d1c91792302d8c5e10541217bc64c2b17d14ebff67bc4ca996b423  abi/gibson-abi-v1.symbols
+35156f1ee95e71dc4674ad679891e86e2ac8179766589bab005177dbf6a46164  bindings/android/probe/README.md
+78f6ee888c31f1b0bf2851cbc78a020877616ebad11f94dea7995b2a9ab8e939  bindings/android/probe/android-app/AndroidManifest.xml
+8d6f218be15baf2f7bb41fc15affcd312d85ec4c62fc31d7653e890515ca9673  bindings/android/probe/android-app/src/org/libgibson/probe/ProbeActivity.java
+2814a23d069b2da03d56c9a899d455ecc55f75210e4fb6bb0b9630769a49b024  bindings/android/probe/frame_probe.c
+b76d203e898f4e9f575ea49bf21019e6633972887f06b5e0a2607a9d4ac34b4d  bindings/android/probe/frame_probe.h
+55896c01a6e5dbe1f33912b992401220a41f348ff8a06215601ef58693f054c1  bindings/android/probe/jni_probe.c
+a17a5405d1b896bbb7352d9818e4ee3c9be0fd6daffdec580e6a225a98fae2fc  bindings/android/probe/package-demo.sh
+a004d7902c40f85edd218da09eba35c09cecd0562e1f5048eeb038fe3d2afb6e  bindings/android/probe/qualify.sh
+e50e51395362c3f876141d837af89b418b70d3e7efe10bff4cce8f44294bd892  bindings/android/probe/src/org/libgibson/probe/GibsonProbe.java
+8d911a4985c9c0966276172bcdb1e8e956d1a42f5a20ca7401f0aca4b742a361  bindings/android/probe/src/org/libgibson/probe/ProbeTest.java
+1540372fd36f70f588f9d3e6e6c7a6a296b32a8e4020acfe1b1dfabb0cd682b4  build.rs
+83a082d20f55fd83f605b171294ba781bc85f0db5fed69a188b5f37c58056ae2  include/gibson.h
