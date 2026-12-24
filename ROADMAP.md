@@ -2,6 +2,101 @@
 
 This document outlines completed work and the planned future milestones for LibGibson.
 
+## Next major development milestone — Gibson World native presentation (P0, 2026-12-03)
+
+> We should stop treating the terminal as libgibson's universe and start treating it as one of libgibson's display devices.
+
+**Owner direction:** implement the native window/compositor architecture as a first-order
+priority in parallel with Minerva development, not as a post-consumer-release embellishment.
+The next substantial LibGibson feature release must deliver a real, consumer-ready native
+presentation path. The release-priority directive, execution order and acceptance checklist
+are tracked in [#475](https://github.com/femboy2112/libgibson/issues/475); reconcile the existing
+[Gibson World 2.0 architecture and GW0–GW7 plan (#439)](https://github.com/femboy2112/libgibson/pull/439)
+with current code. #439 is an open documentation draft, not evidence of implementation.
+
+**Version target:** v0.10.0 is the working next substantial feature milestone under the
+pre-1.0 Release Contract; native presentation is also a defining target for the next
+literal major version, v1.0.0, subject to the separate CORE freeze and release qualification.
+Final numbering remains with the release coordinator/owner; Gibson World 2.0 is a program
+name, not package v2.0.0. This direction does not prohibit 0.9.x maintenance or interrupt
+the current stable-pin consumer release train.
+
+### Architecture and delivery order
+
+- One semantic world and typed interaction route; native pixels, terminal cells/ANSI and
+  offscreen frames are separate projections. Keep source assets at full resolution before
+  terminal-specific reduction. Reuse Stage/Experience/RGBA and existing terminal contracts.
+- Own a real OS window/event loop and composite retained pixel/text/vector/3D surfaces,
+  including a cell-grid compatibility adapter. An embedded terminal, where useful, is a
+  PTY + VT parser/history + independently focused surface. Do not overpaint foreign
+  emulator windows or use global input hooks.
+- First prove a direct software RGBA window presentation with a full-resolution plane,
+  legacy cell layer, typed hit dispatch and real native input. Evaluate GPU acceleration
+  against evidence; preserve software fallback and the lean terminal-only dependency path.
+- Then qualify a useful consumer desktop slice: live conversation, input, menus/settings,
+  status and permission controls, animated source-resolution presence plane, optional
+  embedded terminal. One application state, no duplicated controller or manual switch maze.
+- Make in-place native the normal automatic presentation on a qualified cooperative terminal
+  host **only after** consumer qualification. Stock/unsupported terminals remain in-place ANSI
+  by default; explicit standalone-window mode and terminal override remain available. Desktop
+  launch without a terminal may open a native window. Continue existing maintenance and
+  motion/figure work in parallel on compatible seams.
+- Release requires exact-candidate terminal regressions, pre-quantization negative controls,
+  native window lifecycle/input/DPI/accessibility tests, PTY focus isolation, bounded resource
+  use under inference-like load, downstream live testing, SDK/MSRV/ABI qualification and
+  honest disclosure of unsupported platforms. No screenshot-only substitute for a live gate.
+
+### HD graphical terminal — terminal roots are a release gate
+
+The flagship native consumer must be a **professional high-definition graphical terminal**,
+not a generic GUI with a monospace theme. Target a real 1920×1080 progressive framebuffer
+reference (1080p), with dynamic resize and HiDPI rather than a fixed resolution cap.
+Qualify both terminal-grade native semantic views and an embeddable real PTY/VT surface.
+Preserve terminal keyboard workflow, streaming and scrollback/live-region separation, truecolor,
+cell alignment where required, Unicode/font fallback, selection/copy, caret and paste.
+Render text directly at physical pixel resolution, with proper glyph rasterization and caching.
+Composite full-source-resolution animated character/scene layers independently of terminal
+cell reduction, with alpha, clipping, scaling and motion. Never upscale a low-resolution
+terminal screenshot to claim HD fidelity.
+
+Release blockers: live HD native reference and offscreen capture, pinned-font layout/legibility
+and source-pixel oracles (early-cell-reduction negative control), real PTY/TUI interoperability,
+focus isolation, preserved original ANSI/TTY/SSH workflow and exact-head regressions, downstream
+live avatar/text fidelity and measured responsiveness under inference-like memory/CPU load.
+Use public synthetic assets in library tests. Degrade ambient effects before text or cancellation;
+no mandatory GUI dependency in terminal-only builds. See the HD acceptance subsection of
+[#475](https://github.com/femboy2112/libgibson/issues/475) for the complete criteria.
+
+### Same-window launch — P0, no compulsory extra window
+
+When launched from a compatible terminal, the native consumer must occupy the **existing
+window and launching tab**, returning to the original shell and scrollback on exit or
+failure. A terminal session lease is not ownership of the OS window. MATE Terminal's
+GTK/VTE host must cooperate; evaluate a minimal MATE/VTE host adapter first, with a
+general-purpose LibGibson-compatible terminal host as the fallback design if required.
+Do not silently alter the user's installed terminal or desktop defaults.
+
+Separate embeddable surface/event adapters from standalone window ownership. The host
+retains its event loop, original VTE/PTY/shell, and scoped tab focus while presenting
+the native view. Authenticate any local attachment handshake and restore on close,
+cancel or failure. No foreign-window overlays, global input hooks or assumed X11/Wayland
+embedding support. Unmodified unsupported terminals stay in-place ANSI by default;
+new native windows are explicitly requested (or normal for non-terminal desktop launch).
+
+Release gate: real same-window/same-tab identity, no extra top-level window, native
+text/animated RGBA composition, correct resize/input/focus, original shell/scrollback
+restoration on exit and crash, two-tab isolation, wrong-tab/unsupported-host negative
+controls and explicit separate-window mode. Qualify actual MATE host behavior where
+available; record unsupported/unverified cells. See [#475](https://github.com/femboy2112/libgibson/issues/475)
+for the full launch/attachment contract.
+
+**Scope boundary:** LibGibson owns presentation, not consumer inference, privileged actions,
+private assets, host permissions or application persistence. Terry Davis' Motorcycle
+principle: direct, inspectable control over the engine, with minimal platform adapters
+instead of an opaque widget framework. This section sets development priority; it does not
+declare any previously deferred item completed, change package versions, or authorize a tag.
+
+
 
 ## Current release (updated 2026-11-26): v0.9.2 "clear SIGKILL 2"
 
