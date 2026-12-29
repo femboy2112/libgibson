@@ -523,6 +523,9 @@ fn blend(base: u32, layer: u32, alpha: u8) -> u32 {
 }
 
 #[cfg(test)]
+mod viewport_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use gibson::ui::native::NativeFrameId;
