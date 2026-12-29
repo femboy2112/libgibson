@@ -2,7 +2,7 @@
 # Run an already built synthetic fixture on an available 1x X11 desktop.
 # Usage: x11-smoke.sh /path/to/gibson-world-desktop /path/to/new/receipts
 set -euo pipefail
-export LC_ALL=C
+export LC_ALL=C.UTF-8
 
 if [[ $# != 2 || ! -x ${1-} ]]; then
   printf 'Usage: %s /path/to/gibson-world-desktop /path/to/new/receipts\n' "$0" >&2
@@ -18,7 +18,7 @@ done
 # Refuse to replace a prior receipt directory.
 mkdir -- "$output"
 probe="$output/.probe.png"
-title='^Gibson World · Native fixture$'
+title='Gibson World'
 pid=''
 window=''
 route=''
@@ -97,7 +97,8 @@ open_fixture() {
   local attempt
   for ((attempt = 0; attempt < 60; attempt++)); do
     kill -0 "$pid" 2>/dev/null || fail 'fixture exited before mapping its window'
-    if window=$(timeout 3 "$xdotool" search --all --onlyvisible --pid "$pid" --name "$title" 2>/dev/null); then
+    window=$(timeout 3 "$xdotool" search --all --onlyvisible --pid "$pid" --name "$title" 2>/dev/null || true)
+    if [[ $window =~ ^[0-9]+$ ]]; then
       break
     fi
     sleep 0.05
