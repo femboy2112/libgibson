@@ -12,7 +12,7 @@ use crate::cell::Line;
 use crate::node::{FitIntent, ImageKey};
 use crate::raster::{over_pixel, RgbRaster, RgbaRaster};
 use crate::TextInputState;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
@@ -40,6 +40,16 @@ impl LogicalRect {
         let dx = i64::from(x) - i64::from(self.x);
         let dy = i64::from(y) - i64::from(self.y);
         (0..i64::from(self.width)).contains(&dx) && (0..i64::from(self.height)).contains(&dy)
+    }
+
+    fn overlaps(self, clip: Self) -> bool {
+        let left = i64::from(self.x.max(clip.x));
+        let top = i64::from(self.y.max(clip.y));
+        let right = (i64::from(self.x) + i64::from(self.width))
+            .min(i64::from(clip.x) + i64::from(clip.width));
+        let bottom = (i64::from(self.y) + i64::from(self.height))
+            .min(i64::from(clip.y) + i64::from(clip.height));
+        left < right && top < bottom
     }
 }
 
@@ -319,6 +329,7 @@ pub struct NativeHitMap {
     id: NativeFrameId,
     stamp: u64,
     regions: Vec<PaintedTarget>,
+    visibility: BTreeMap<Key, bool>,
 }
 
 impl NativeHitMap {
@@ -326,12 +337,15 @@ impl NativeHitMap {
         if regions.len() > MAX_UI_ELEMENTS {
             return Err(NativeHitError::TooManyTargets);
         }
-        let mut seen = BTreeSet::new();
+        let mut visibility = BTreeMap::new();
         for region in regions {
             if !scene.supports(&region.key) {
                 return Err(NativeHitError::UnknownTarget(region.key.clone()));
             }
-            if !seen.insert(&region.key) {
+            if visibility
+                .insert(region.key.clone(), region.bounds.overlaps(region.clip))
+                .is_some()
+            {
                 return Err(NativeHitError::DuplicateTarget(region.key.clone()));
             }
         }
@@ -339,6 +353,7 @@ impl NativeHitMap {
             id: scene.id,
             stamp: scene.stamp,
             regions: regions.to_vec(),
+            visibility,
         })
     }
 
@@ -348,6 +363,11 @@ impl NativeHitMap {
 
     pub(super) fn stamp(&self) -> u64 {
         self.stamp
+    }
+
+    /// Whether the target has a nonempty painted rectangle inside its clip.
+    pub fn is_visible(&self, key: &Key) -> bool {
+        self.visibility.get(key).copied().unwrap_or(false)
     }
 
     /// The frontmost painted target containing this point. Eligibility and
@@ -617,5 +637,71 @@ mod tests {
         assert_eq!(scene.focus, Some(Key::named("settings")));
         let enter = Event::Key(KeyEvent::new(KeyCode::Enter, KeyModifiers::empty()));
         assert_eq!(runtime.handle_event(&enter).actions, [1]);
+    }
+
+    #[test]
+    fn native_keyboard_skips_unpainted_and_fully_clipped_targets() {
+        let world = screen().children([
+            button("First").key("first").on_press(1),
+            button("Omitted").key("omitted").on_press(2),
+            button("Clipped").key("clipped").on_press(3),
+            button("Disabled")
+                .key("disabled")
+                .disabled(true)
+                .on_press(4),
+            button("Last").key("last").on_press(5),
+        ]);
+        let mut runtime = UiRuntime::new(skins::SWISS_SIGNAL);
+        let scene = runtime
+            .native_frame(&world, environment(), Duration::ZERO, frame_id(1))
+            .unwrap();
+        let clip = rect(0, 0, 20, 20);
+        let map = NativeHitMap::new(
+            &scene,
+            &[
+                target("first", rect(0, 0, 20, 5), clip),
+                target("clipped", rect(0, 20, 20, 5), clip),
+                target("disabled", rect(0, 5, 20, 5), clip),
+                target("last", rect(0, 10, 20, 5), clip),
+            ],
+        )
+        .unwrap();
+        let key = |code, modifiers| Event::Key(KeyEvent::new(code, modifiers));
+        let enter = key(KeyCode::Enter, KeyModifiers::empty());
+        for hidden in ["omitted", "clipped"] {
+            assert!(runtime.set_focus(&Key::named(hidden)));
+            assert!(runtime.handle_native_event(&map, &enter).actions.is_empty());
+        }
+
+        assert!(runtime.set_focus(&Key::named("first")));
+        let tab = key(KeyCode::Tab, KeyModifiers::empty());
+        assert!(runtime.handle_native_event(&map, &tab).consumed);
+        assert_eq!(runtime.focus(), Some(&Key::named("last")));
+        let back_tab = key(KeyCode::Tab, KeyModifiers::SHIFT);
+        assert!(runtime.handle_native_event(&map, &back_tab).consumed);
+        assert_eq!(runtime.focus(), Some(&Key::named("first")));
+        let right = key(KeyCode::Right, KeyModifiers::empty());
+        assert!(runtime.handle_native_event(&map, &right).consumed);
+        assert_eq!(runtime.handle_native_event(&map, &enter).actions, [5]);
+    }
+
+    #[test]
+    fn native_escape_dismisses_a_modal_without_painted_targets() {
+        let world = screen().overlay(
+            modal("Decision")
+                .on_dismiss(1)
+                .child(button("Unpainted").on_press(2)),
+        );
+        let mut runtime = UiRuntime::new(skins::SWISS_SIGNAL);
+        let scene = runtime
+            .native_frame(&world, environment(), Duration::ZERO, frame_id(1))
+            .unwrap();
+        let map = NativeHitMap::new(&scene, &[]).unwrap();
+        let enter = Event::Key(KeyEvent::new(KeyCode::Enter, KeyModifiers::empty()));
+        let rejected = runtime.handle_native_event(&map, &enter);
+        assert!(rejected.consumed);
+        assert!(rejected.actions.is_empty());
+        let escape = Event::Key(KeyEvent::new(KeyCode::Esc, KeyModifiers::empty()));
+        assert_eq!(runtime.handle_native_event(&map, &escape).actions, [1]);
     }
 }

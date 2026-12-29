@@ -220,8 +220,9 @@ impl<A: Clone> UiRuntime<A> {
         self.native_stamp = None;
     }
 
-    /// Route normalized native keyboard or paste input only for a current,
-    /// submitted frame. Uses the existing keyboard and editor semantics.
+    /// Route normalized native keyboard or paste input for a current, submitted
+    /// frame. Focus traversal and focused actions require painted targets.
+    /// Modal Escape remains available to dismiss the active scope.
     pub fn handle_native_event(&mut self, map: &NativeHitMap, event: &Event) -> EventOutcome<A> {
         if self.native_stamp != Some(map.stamp()) {
             return EventOutcome {
@@ -229,7 +230,7 @@ impl<A: Clone> UiRuntime<A> {
                 ..EventOutcome::default()
             };
         }
-        let outcome = self.handle_event(event);
+        let outcome = self.route_event(event, Some(map));
         if !outcome.actions.is_empty() {
             self.invalidate_native_frame();
         }
@@ -419,17 +420,18 @@ impl<A: Clone> UiRuntime<A> {
     /// that needs a global hotkey to work under a modal must route it itself, before
     /// calling `handle_event`. A `set_global_keys` API is deferred.
     pub fn handle_event(&mut self, event: &Event) -> EventOutcome<A> {
+        self.route_event(event, None)
+    }
+
+    fn route_event(&mut self, event: &Event, painted: Option<&NativeHitMap>) -> EventOutcome<A> {
         let mut outcome = EventOutcome::default();
         let modal_active = self.interactions.active_modal().is_some();
         if let Event::Key(key) = event {
             match key.code {
                 KeyCode::Tab | KeyCode::BackTab => {
-                    if key.code == KeyCode::BackTab || key.modifiers.contains(KeyModifiers::SHIFT) {
-                        self.focus_ring.focus_prev();
-                    } else {
-                        self.focus_ring.focus_next();
-                    }
-                    outcome.consumed = !self.focus_keys.is_empty() || modal_active;
+                    let forward =
+                        key.code == KeyCode::Tab && !key.modifiers.contains(KeyModifiers::SHIFT);
+                    outcome.consumed = self.move_focus(forward, painted) || modal_active;
                     return outcome;
                 }
                 KeyCode::Esc if modal_active => {
@@ -446,7 +448,11 @@ impl<A: Clone> UiRuntime<A> {
                 _ => {}
             }
         }
-        if let Some(entry) = self.focus().and_then(|key| self.interactions.get(key)) {
+        if let Some(entry) = self
+            .focus()
+            .filter(|key| painted.is_none_or(|map| map.is_visible(key)))
+            .and_then(|key| self.interactions.get(key))
+        {
             if let Event::Key(key) = event {
                 let activate = key.code == KeyCode::Enter
                     || (key.code == KeyCode::Char(' ')
@@ -493,20 +499,27 @@ impl<A: Clone> UiRuntime<A> {
                 KeyCode::Up | KeyCode::Left => Some(false),
                 _ => None,
             };
-            if let Some(forward) = forward {
-                if !self.focus_keys.is_empty() {
-                    if forward {
-                        self.focus_ring.focus_next();
-                    } else {
-                        self.focus_ring.focus_prev();
-                    }
-                    outcome.consumed = true;
-                    return outcome;
-                }
+            if forward.is_some_and(|forward| self.move_focus(forward, painted)) {
+                outcome.consumed = true;
+                return outcome;
             }
         }
         outcome.consumed = modal_active && matches!(event, Event::Key(_) | Event::Paste(_));
         outcome
+    }
+
+    fn move_focus(&mut self, forward: bool, painted: Option<&NativeHitMap>) -> bool {
+        for _ in 0..self.focus_keys.len() {
+            if forward {
+                self.focus_ring.focus_next();
+            } else {
+                self.focus_ring.focus_prev();
+            }
+            if painted.is_none_or(|map| self.focus().is_some_and(|key| map.is_visible(key))) {
+                return true;
+            }
+        }
+        false
     }
 }
 
