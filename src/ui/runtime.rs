@@ -2,10 +2,12 @@
 
 use super::compile::{
     collect_metadata, lower_with_metadata, BuildCx, Compiled, ElementState, PresentationCx,
+    UiMetadata,
 };
 use super::element::{Element, Key};
-use super::interaction::{EventOutcome, InteractionMap, UiError};
+use super::interaction::{EventOutcome, Interaction, InteractionMap, UiError};
 use super::motion::{MotionPlan, MotionPreference, MotionRole};
+use super::native::{NativeFrameId, NativeHitMap, NativeScene};
 use super::skin::{skins, ResolvedSkin, Skin, UiEnvironment};
 use crate::focus::{FocusId, FocusRing};
 use crate::glyph::detect_glyph_mode_from_env;
@@ -59,6 +61,7 @@ pub struct UiRuntime<A> {
     pending: BTreeMap<Key, MotionRole>,
     changes: Vec<KeyChange>,
     last_time: Duration,
+    native_stamp: Option<u64>,
 }
 
 impl<A: Clone> UiRuntime<A> {
@@ -77,12 +80,14 @@ impl<A: Clone> UiRuntime<A> {
             pending: BTreeMap::new(),
             changes: Vec::new(),
             last_time: Duration::ZERO,
+            native_stamp: None,
         }
     }
 
     pub fn set_skin(&mut self, skin: Skin) {
         self.skin = skin;
         self.resolved = None;
+        self.invalidate_native_frame();
         // Do not carry the previous design grammar's effects into the new skin.
         self.animations.clear();
         self.pending.clear();
@@ -178,6 +183,91 @@ impl<A: Clone> UiRuntime<A> {
         // Validate before changing identity, capture state, or effects. The
         // resulting sidecars are reused by lowering, never collected twice.
         let metadata = collect_metadata(element)?;
+        self.invalidate_native_frame();
+        self.reconcile(&metadata, environment, time);
+        let cx = self.presentation_cx(environment, time);
+        Ok(lower_with_metadata(element, &cx, metadata))
+    }
+
+    /// Reconciles the same semantic tree for a nonterminal view. The backend
+    /// measures and paints the returned scene, then reports its hit geometry.
+    /// Each view owns its own runtime, while the application continues to own
+    /// the tree's sources, state and action dispatch.
+    pub fn native_frame<'a>(
+        &mut self,
+        element: &'a Element<A>,
+        environment: UiEnvironment,
+        time: Duration,
+        id: NativeFrameId,
+    ) -> Result<NativeScene<'a>, UiError> {
+        self.invalidate_native_frame();
+        let mut metadata = collect_metadata(element)?;
+        let mut scene = NativeScene::build(element, &metadata, id, time.max(self.last_time))?;
+        metadata
+            .interactions
+            .entries
+            .retain(|entry| scene.supports(&entry.key));
+        self.reconcile(&metadata, environment, time);
+        scene.focus = self.focus().cloned();
+        self.native_stamp = Some(scene.stamp());
+        Ok(scene)
+    }
+
+    /// Drop pointer eligibility when resize, focus loss, close or a renderer
+    /// failure invalidates the submitted geometry. Render a new frame before
+    /// accepting the next native pointer action.
+    pub fn invalidate_native_frame(&mut self) {
+        self.native_stamp = None;
+    }
+
+    /// Route normalized native keyboard or paste input only for a current,
+    /// submitted frame. Uses the existing keyboard and editor semantics.
+    pub fn handle_native_event(&mut self, map: &NativeHitMap, event: &Event) -> EventOutcome<A> {
+        if self.native_stamp != Some(map.stamp()) {
+            return EventOutcome {
+                consumed: true,
+                ..EventOutcome::default()
+            };
+        }
+        let outcome = self.handle_event(event);
+        if !outcome.actions.is_empty() {
+            self.invalidate_native_frame();
+        }
+        outcome
+    }
+
+    /// Route activation of an actually painted target. The shared focus ring
+    /// enforces disabled and modal precedence before the same typed action
+    /// lookup used by keyboard activation. The host still validates the action.
+    /// Text input clicks only transfer focus. The caller must match press and
+    /// release within a live window before delivering an activation here.
+    pub fn activate_native(&mut self, map: &NativeHitMap, x: i32, y: i32) -> EventOutcome<A> {
+        let mut outcome = EventOutcome::default();
+        if self.native_stamp != Some(map.stamp()) {
+            outcome.consumed = true;
+            return outcome;
+        }
+        let Some(key) = map.target_at(x, y) else {
+            outcome.consumed = self.interactions.active_modal().is_some();
+            return outcome;
+        };
+        outcome.consumed = true;
+        if self.set_focus(key) {
+            if let Some(entry) = self
+                .interactions
+                .get(key)
+                .filter(|entry| entry.input.is_none())
+            {
+                outcome.actions.extend(activation(entry, &mut self.pending));
+                if !outcome.actions.is_empty() {
+                    self.invalidate_native_frame();
+                }
+            }
+        }
+        outcome
+    }
+
+    fn reconcile(&mut self, metadata: &UiMetadata<A>, environment: UiEnvironment, time: Duration) {
         let time = time.max(self.last_time);
         let skin = self.resolve(environment);
         self.changes.clear();
@@ -268,8 +358,6 @@ impl<A: Clone> UiRuntime<A> {
         self.previous = metadata.keys.clone();
         self.presented_focus = focused;
         self.last_time = time;
-        let cx = self.presentation_cx(environment, time);
-        Ok(lower_with_metadata(element, &cx, metadata))
     }
 
     fn reconcile_focus(&mut self, map: &InteractionMap<A>) {
@@ -365,10 +453,9 @@ impl<A: Clone> UiRuntime<A> {
                         && key.modifiers.is_empty()
                         && entry.input.is_none());
                 if activate {
-                    if let Some(action) = &entry.on_press {
-                        outcome.actions.push(action.clone());
+                    if let Some(action) = activation(entry, &mut self.pending) {
+                        outcome.actions.push(action);
                         outcome.consumed = true;
-                        self.pending.insert(entry.key.clone(), MotionRole::Activate);
                         return outcome;
                     }
                 }
@@ -421,6 +508,15 @@ impl<A: Clone> UiRuntime<A> {
         outcome.consumed = modal_active && matches!(event, Event::Key(_) | Event::Paste(_));
         outcome
     }
+}
+
+fn activation<A: Clone>(
+    entry: &Interaction<A>,
+    pending: &mut BTreeMap<Key, MotionRole>,
+) -> Option<A> {
+    let action = entry.on_press.clone()?;
+    pending.insert(entry.key.clone(), MotionRole::Activate);
+    Some(action)
 }
 
 fn is_edit_event(event: &Event) -> bool {
