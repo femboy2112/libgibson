@@ -3,6 +3,7 @@
 //! The `x11` feature is isolated in this package. The caller owns all application
 //! state, protocol, and action validation. The shell paints the fixture's named
 //! regions from the existing semantic tree and reports only painted action keys.
+pub use gibson;
 use gibson::ui::{Control, Element};
 use std::time::Duration;
 
