@@ -2,10 +2,12 @@
 //! adapter with independent geometry and caller-supplied text measurement.
 
 use super::{LogicalRect, NativeKind, NativeNode, NativeScene, PaintedTarget};
+use crate::TextAreaState;
 use std::borrow::Cow;
 use taffy::geometry::{Point, Rect, Size};
 use taffy::prelude::*;
 use taffy::TaffyError;
+use unicode_segmentation::UnicodeSegmentation;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TextRole {
@@ -53,12 +55,16 @@ impl Default for LayoutMetrics {
 struct Label<'a> {
     text: Cow<'a, str>,
     role: TextRole,
+    caret: Option<(usize, usize)>,
 }
 
 pub struct PlacedText<'a> {
     pub text: Cow<'a, str>,
     pub role: TextRole,
     pub bounds: LogicalRect,
+    /// Multiline editor caret as `(line, byte offset)` in the displayed text.
+    /// The shared editor already wrapped these lines.
+    pub caret: Option<(usize, usize)>,
 }
 
 /// One item in back-to-front order. Renderers use bounds for geometry and
@@ -122,6 +128,7 @@ pub fn opaque(kind: NativeKind<'_>) -> bool {
         NativeKind::Modal(_)
             | NativeKind::Panel(_)
             | NativeKind::Input(..)
+            | NativeKind::TextArea(..)
             | NativeKind::Button(_)
             | NativeKind::Choice(_)
             | NativeKind::Toggle(_)
@@ -189,7 +196,8 @@ impl<'scene, 'tree> Arrange<'scene, 'tree, '_> {
         let mut children = Vec::with_capacity(node.children.len());
         let mut ids = Vec::new();
         let mut label = None;
-        if let Some(value) = text(node) {
+        let max_rows = self.viewport.height / u32::from(self.metrics.line.max(1)) + 1;
+        if let Some(value) = text(node, max_rows as usize) {
             let id = flex.new_leaf_with_context(
                 Style {
                     min_size: Size {
@@ -254,6 +262,7 @@ impl<'scene, 'tree> Arrange<'scene, 'tree, '_> {
                     f32::from(self.metrics.panel_padding)
                 }
                 NativeKind::Input(..)
+                | NativeKind::TextArea(..)
                 | NativeKind::Button(_)
                 | NativeKind::Choice(_)
                 | NativeKind::Toggle(_) => f32::from(self.metrics.control_padding),
@@ -272,6 +281,9 @@ impl<'scene, 'tree> Arrange<'scene, 'tree, '_> {
                 width = Dimension::length(f32::from(source.width()));
             }
             NativeKind::Input(..) => width = Dimension::length(220.0),
+            NativeKind::TextArea(_, columns, _) => {
+                width = Dimension::length(f32::from(columns) * f32::from(self.metrics.column));
+            }
             NativeKind::Divider => height = Dimension::length(1.0),
             _ => {}
         }
@@ -356,6 +368,7 @@ impl<'scene, 'tree> Arrange<'scene, 'tree, '_> {
                             return Size::ZERO;
                         };
                         let width = match (known.width, room.width) {
+                            _ if label.caret.is_some() => TextWidth::Intrinsic,
                             (Some(width), _) | (_, AvailableSpace::Definite(width)) => {
                                 TextWidth::Wrapped(width.max(0.0))
                             }
@@ -396,6 +409,7 @@ impl<'scene, 'tree> Arrange<'scene, 'tree, '_> {
                     text: label.text,
                     role: label.role,
                     bounds: rectangle(origin(location, placed.location), placed.size),
+                    caret: label.caret,
                 })
             })
             .transpose()?;
@@ -473,7 +487,7 @@ fn dimension(cells: Option<u16>, percent: Option<f32>, unit: u16, default: Dimen
     }
 }
 
-fn text<'scene>(node: &'scene NativeNode<'_>) -> Option<Label<'scene>> {
+fn text<'scene>(node: &'scene NativeNode<'_>, max_rows: usize) -> Option<Label<'scene>> {
     let (text, role) = match node.kind {
         NativeKind::Text(text) => (text.into(), TextRole::Body),
         NativeKind::Heading(text) | NativeKind::Modal(text) | NativeKind::Panel(text) => {
@@ -503,13 +517,55 @@ fn text<'scene>(node: &'scene NativeNode<'_>) -> Option<Label<'scene>> {
             },
             TextRole::Editor,
         ),
+        NativeKind::TextArea(state, columns, rows) => {
+            return Some(area_label(state, columns, usize::from(rows).min(max_rows)));
+        }
         NativeKind::CellFallback(label) => (
             format!("{label} · terminal presentation").into(),
             TextRole::Status,
         ),
         _ => return None,
     };
-    Some(Label { text, role })
+    Some(Label {
+        text,
+        role,
+        caret: None,
+    })
+}
+
+fn area_label(state: &TextAreaState, columns: u16, rows: usize) -> Label<'static> {
+    let rows = rows.max(1);
+    let visual = state.visual_rows(columns);
+    let offsets: Vec<_> = state
+        .text
+        .grapheme_indices(true)
+        .map(|(offset, _)| offset)
+        .chain([state.text.len()])
+        .collect();
+    let cursor = state.cursor_grapheme.min(offsets.len() - 1);
+    let cursor_row = visual.partition_point(|row| row.start <= cursor) - 1;
+    let start_row = state
+        .scroll_row
+        .clamp(cursor_row.saturating_sub(rows - 1), cursor_row);
+    let mut content = String::new();
+    for row in start_row..start_row + rows {
+        if row != start_row {
+            content.push('\n');
+        }
+        if let Some(row) = visual.get(row) {
+            content.push_str(&state.text[offsets[row.start]..offsets[row.end]]);
+        }
+        // Shape empty rows too, including the last line of a trailing newline.
+        content.push(' ');
+    }
+    Label {
+        text: content.into(),
+        role: TextRole::Editor,
+        caret: Some((
+            cursor_row - start_row,
+            offsets[cursor] - offsets[visual[cursor_row].start],
+        )),
+    }
 }
 
 fn origin(parent: Point<f32>, child: Point<f32>) -> Point<f32> {

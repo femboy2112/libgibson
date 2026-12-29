@@ -5,13 +5,13 @@
 //! pixels. This module owns neither a window nor the application's actions.
 
 use super::compile::{key, UiMetadata, MAX_UI_ELEMENTS};
-use super::element::{Element, ElementKind, Key, ToneSpan};
+use super::element::{area_cols, Element, ElementKind, Key, ToneSpan};
 use super::interaction::UiError;
 use super::style::{Emphasis, Tone};
 use crate::cell::Line;
 use crate::node::{FitIntent, ImageKey};
 use crate::raster::{over_pixel, RgbRaster, RgbaRaster};
-use crate::TextInputState;
+use crate::{TextAreaState, TextInputState};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -98,6 +98,8 @@ pub enum NativeKind<'a> {
     Choice(&'a str),
     Toggle(&'a str),
     Input(&'a TextInputState, Option<&'a str>),
+    /// App-owned multiline draft, wrap columns and visible editor rows.
+    TextArea(&'a TextAreaState, u16, u16),
     Status(&'a str),
     Image(&'a RgbaRaster, FitIntent),
     Modal(&'a str),
@@ -269,6 +271,7 @@ fn content<A>(element: &Element<A>) -> NativeKind<'_> {
         ElementKind::Input { state, placeholder } => {
             NativeKind::Input(state, placeholder.as_deref())
         }
+        ElementKind::Area { state, rows } => NativeKind::TextArea(state, area_cols(element), *rows),
         ElementKind::Status(text) | ElementKind::Badge(text) | ElementKind::Toast(text) => {
             NativeKind::Status(text)
         }

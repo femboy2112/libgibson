@@ -1,12 +1,13 @@
 //! CPU renderer shared by native windows and offscreen hosts.
 
 use cosmic_text::{
-    Attrs, Buffer, Color, Family, FontSystem, Metrics, Shaping, SwashCache, Weight, Wrap,
+    Attrs, Buffer, Color, Cursor, Edit, Editor, Family, FontSystem, Metrics, Shaping, SwashCache,
+    Weight, Wrap,
 };
 use gibson::node::FitIntent;
 use gibson::raster::{downscale_area, RgbaRaster};
 use gibson::ui::native::layout::{
-    arrange, intersect, LayoutMetrics, PlacedNode, TextRole, TextWidth,
+    arrange, intersect, LayoutMetrics, PlacedNode, PlacedText, TextRole, TextWidth,
 };
 use gibson::ui::native::{LogicalRect, NativeHitMap, NativeKind, NativeScene};
 use gibson::ui::{Emphasis, Key, Tone};
@@ -201,6 +202,7 @@ impl Canvas<'_, '_> {
     fn paint(&mut self, item: &PlacedNode<'_, '_>, focus: Option<&Key>) {
         let p = self.palette;
         let node = item.node;
+        let focused = !node.disabled && focus.is_some() && node.key.as_ref() == focus;
         if let Some(bounds) = item.backdrop {
             self.fill(bounds, 0x000000, 174);
         }
@@ -208,6 +210,7 @@ impl Canvas<'_, '_> {
             NativeKind::Modal(_)
             | NativeKind::Panel(_)
             | NativeKind::Input(..)
+            | NativeKind::TextArea(..)
             | NativeKind::Button(_)
             | NativeKind::Choice(_)
             | NativeKind::Toggle(_) => {
@@ -238,9 +241,9 @@ impl Canvas<'_, '_> {
                     _ => p.foreground,
                 }
             };
-            self.text(label.bounds, item.clip, &label.text, label.role, color);
+            self.text(label, item.clip, color, focused);
         }
-        if !node.disabled && focus.is_some() && node.key.as_ref() == focus {
+        if focused {
             self.border(item.bounds, item.clip, p.accent, 2);
         }
     }
@@ -297,14 +300,8 @@ impl Canvas<'_, '_> {
         )
     }
 
-    fn text(
-        &mut self,
-        bounds: LogicalRect,
-        clip: LogicalRect,
-        text: &str,
-        role: TextRole,
-        rgb: u32,
-    ) {
+    fn text(&mut self, label: &PlacedText<'_>, clip: LogicalRect, rgb: u32, focused: bool) {
+        let bounds = label.bounds;
         let clip = self.clipped(intersect(bounds, clip));
         if clip.0 == clip.2 || clip.1 == clip.3 {
             return;
@@ -314,33 +311,53 @@ impl Canvas<'_, '_> {
             self.physical(i64::from(bounds.y)),
         );
         let renderer = &mut self.renderer;
-        let layout = shape(
+        let width = if label.caret.is_some() {
+            TextWidth::Intrinsic
+        } else {
+            TextWidth::Wrapped(bounds.width as f32)
+        };
+        let mut layout = shape(
             &mut renderer.fonts,
-            role,
-            text,
-            TextWidth::Wrapped(bounds.width as f32),
+            label.role,
+            &label.text,
+            width,
             self.buffer.scale as f32,
         );
+        if label.caret.is_some() {
+            layout.set_tab_width(&mut renderer.fonts, 4);
+        }
         let (red, green, blue) = channels(rgb);
-        layout.draw(
-            &mut renderer.fonts,
-            &mut renderer.glyphs,
-            Color::rgb(red, green, blue),
-            |x, y, w, h, color| {
-                let rgb = pack(color.r(), color.g(), color.b());
-                for row in
-                    (origin.1 + y).max(clip.1 as i32)..(origin.1 + y + h as i32).min(clip.3 as i32)
+        let color = Color::rgb(red, green, blue);
+        let draw = |x: i32, y: i32, w: u32, h: u32, color: Color| {
+            let rgb = pack(color.r(), color.g(), color.b());
+            for row in
+                (origin.1 + y).max(clip.1 as i32)..(origin.1 + y + h as i32).min(clip.3 as i32)
+            {
+                let offset = row as usize * self.buffer.width as usize;
+                for col in
+                    (origin.0 + x).max(clip.0 as i32)..(origin.0 + x + w as i32).min(clip.2 as i32)
                 {
-                    let offset = row as usize * self.buffer.width as usize;
-                    for col in (origin.0 + x).max(clip.0 as i32)
-                        ..(origin.0 + x + w as i32).min(clip.2 as i32)
-                    {
-                        let target = &mut self.buffer.pixels[offset + col as usize];
-                        *target = blend(*target, rgb, color.a());
-                    }
+                    let target = &mut self.buffer.pixels[offset + col as usize];
+                    *target = blend(*target, rgb, color.a());
                 }
-            },
-        );
+            }
+        };
+        if let Some((line, byte)) = label.caret.filter(|_| focused) {
+            let mut editor = Editor::new(layout);
+            editor.set_cursor(Cursor::new(line, byte));
+            let (r, g, b) = channels(self.palette.accent);
+            editor.draw(
+                &mut renderer.fonts,
+                &mut renderer.glyphs,
+                color,
+                Color::rgb(r, g, b),
+                color,
+                color,
+                draw,
+            );
+        } else {
+            layout.draw(&mut renderer.fonts, &mut renderer.glyphs, color, draw);
+        }
     }
 
     fn image(
