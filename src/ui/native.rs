@@ -454,7 +454,7 @@ mod tests {
         let world = screen::<()>()
             .child(pixel_image(Arc::clone(&source), (1, 1)).key("image"))
             .child(text(sample))
-            .child(raw(Node::column()).key("legacy"));
+            .child(raw(Node::col()).key("legacy"));
         let mut runtime = UiRuntime::new(skins::SWISS_SIGNAL);
         let scene = runtime
             .native_frame(
@@ -600,7 +600,7 @@ mod tests {
     #[test]
     fn fallback_content_does_not_become_a_native_action() {
         let world = screen()
-            .child(raw(Node::column()).key("legacy").on_press(99))
+            .child(raw(Node::col()).key("legacy").on_press(99))
             .child(text("Verified approval").key("prose"))
             .child(button("Settings").key("settings").on_press(1));
         let mut runtime = UiRuntime::new(skins::SWISS_SIGNAL);
