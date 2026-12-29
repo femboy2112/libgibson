@@ -45,6 +45,11 @@ pub trait DesktopWorld {
         }
     }
 
+    #[cfg(feature = "software")]
+    fn heading_style(&self) -> software::HeadingStyle {
+        software::HeadingStyle::Standard
+    }
+
     fn poll_interval(&self) -> Option<Duration> {
         None
     }

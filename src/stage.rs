@@ -102,6 +102,7 @@ fn map_tree<A: 'static, B: 'static>(element: Element<A>, map: Arc<dyn Fn(A) -> B
         error: element.error,
         hint: element.hint,
         emphasis: element.emphasis,
+        control_appearance: element.control_appearance,
         density: element.density,
         elevation: element.elevation,
         number: element.number,

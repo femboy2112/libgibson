@@ -116,6 +116,7 @@ impl<W: DesktopWorld> Desktop<W> {
         let focused = self.focused;
         let runtime = &mut self.runtime;
         let repeats = &mut self.activation_repeats;
+        self.renderer.set_heading_style(self.world.heading_style());
         let presented = self.renderer.render_with_focus(
             Framebuffer {
                 pixels: &mut buffer,

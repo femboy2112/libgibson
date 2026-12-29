@@ -33,5 +33,5 @@ pub use interaction::*;
 pub use motion::{MotionPreference, MotionRole};
 pub use runtime::*;
 pub use skin::{skins, DepthPalette, ResolvedSkin, Skin, UiEnvironment};
-pub use style::{Density, Elevation, Emphasis, Tone};
+pub use style::{ControlAppearance, Density, Elevation, Emphasis, Tone};
 pub use view_transition::{Dir, TransitionKind, ViewTransition};
