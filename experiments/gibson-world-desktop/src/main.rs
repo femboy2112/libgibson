@@ -22,16 +22,19 @@ fn terminal() -> std::io::Result<()> {
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    match std::env::args().nth(1).as_deref() {
+    let mode = std::env::args().nth(1);
+    match mode.as_deref() {
         Some("--terminal") => terminal().map_err(Into::into),
         #[cfg(all(feature = "x11", target_os = "linux"))]
-        Some("--native") => {
-            let state = gibson_world_desktop::run(Fixture::new())?;
+        Some("--native" | "--two-views") => {
+            let fixture = Fixture::new();
+            let fixture = if mode.as_deref() == Some("--two-views") { fixture.with_two_views() } else { fixture };
+            let state = gibson_world_desktop::run(fixture)?;
             eprintln!("{}", state.receipt());
             Ok(())
         }
         _ => Err(
-            "usage: gibson-world-desktop --terminal | --native (Linux with --features x11)".into(),
+            "usage: gibson-world-desktop --terminal | --native | --two-views (native modes require Linux and the x11 feature)".into(),
         ),
     }
 }

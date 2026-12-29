@@ -30,6 +30,9 @@ pub struct Fixture {
     declined: bool,
     high_contrast: bool,
     image: Arc<RgbaRaster>,
+    two_views: bool,
+    observation: Option<std::sync::mpsc::Receiver<()>>,
+    received_observation: bool,
 }
 
 impl Fixture {
@@ -42,7 +45,16 @@ impl Fixture {
             declined: false,
             high_contrast: false,
             image: Arc::new(test_image()),
+            two_views: false,
+            observation: None,
+            received_observation: false,
         }
+    }
+
+    #[cfg(all(feature = "x11", target_os = "linux"))]
+    pub fn with_two_views(mut self) -> Self {
+        self.two_views = true;
+        self
     }
 
     pub fn apply(&mut self, message: Message) -> Control {
@@ -147,7 +159,12 @@ impl Fixture {
             heading("Gibson World").key("brand"),
             navigation,
             content,
-            status("Synthetic session · No host operations").key("status"),
+            status(if self.received_observation {
+                "Synthetic session · Observation arrived"
+            } else {
+                "Synthetic session · No host operations"
+            })
+            .key("status"),
         ]);
         if self.review_open {
             root = root.overlay(
@@ -216,6 +233,51 @@ impl gibson_world_desktop::DesktopWorld for Fixture {
 
     fn apply(&mut self, message: Message) -> Control {
         self.apply(message)
+    }
+
+    fn initial_windows(&self) -> Vec<gibson_world_desktop::WindowSpec> {
+        use gibson_world_desktop::WindowSpec;
+        if self.two_views {
+            vec![
+                WindowSpec {
+                    title: format!("{} A", self.title()),
+                    width: 610,
+                    height: 520,
+                },
+                WindowSpec {
+                    title: format!("{} B", self.title()),
+                    width: 590,
+                    height: 440,
+                },
+            ]
+        } else {
+            vec![WindowSpec::new(self.title())]
+        }
+    }
+
+    fn connect_wake(&mut self, wake: gibson_world_desktop::Wake) {
+        if self.two_views {
+            let (send, receive) = std::sync::mpsc::channel();
+            self.observation = Some(receive);
+            std::thread::spawn(move || {
+                std::thread::sleep(std::time::Duration::from_millis(350));
+                if send.send(()).is_ok() {
+                    wake.notify();
+                }
+            });
+        }
+    }
+
+    fn poll(&mut self) -> bool {
+        let arrived = self
+            .observation
+            .as_ref()
+            .is_some_and(|receiver| receiver.try_recv().is_ok());
+        if arrived {
+            self.received_observation = true;
+            self.observation = None;
+        }
+        arrived
     }
 
     fn high_contrast(&self) -> bool {
