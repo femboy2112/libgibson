@@ -18,6 +18,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 pub mod layout;
+mod viewport;
+use viewport::NativeViewportRegion;
+pub use viewport::{NativeViewport, NativeViewportPosition, NativeViewportScroll};
 
 static NEXT_STAMP: AtomicU64 = AtomicU64::new(1);
 
@@ -107,6 +110,7 @@ pub enum NativeKind<'a> {
     Viewport {
         column: i32,
         row: i32,
+        native: Option<&'a NativeViewportPosition>,
     },
     Divider,
     /// The native subset has no faithful descriptor for this element.
@@ -133,6 +137,7 @@ pub struct NativeNode<'a> {
     pub hint: Option<&'a str>,
     pub children: Vec<Self>,
     pub overlays: Vec<Self>,
+    scroll_eligible: bool,
 }
 
 /// One validated tree at the caller's explicit presentation time.
@@ -153,12 +158,14 @@ impl<'a> NativeScene<'a> {
         id: NativeFrameId,
         time: Duration,
     ) -> Result<Self, UiError> {
+        let active_modal = metadata.interactions.active_modal().map(|modal| &modal.key);
         let mut projection = Projection {
             metadata,
             targets: BTreeSet::new(),
             remaining: MAX_UI_ELEMENTS,
+            active_modal,
         };
-        let root = projection.node(element, &mut Vec::new(), false)?;
+        let root = projection.node(element, &mut Vec::new(), false, active_modal.is_none())?;
         Ok(Self {
             root,
             id,
@@ -182,6 +189,7 @@ struct Projection<'m, A> {
     metadata: &'m UiMetadata<A>,
     targets: BTreeSet<Key>,
     remaining: usize,
+    active_modal: Option<&'m Key>,
 }
 
 impl<A> Projection<'_, A> {
@@ -190,6 +198,7 @@ impl<A> Projection<'_, A> {
         element: &'a Element<A>,
         path: &mut Vec<usize>,
         inert: bool,
+        active_scope: bool,
     ) -> Result<NativeNode<'a>, UiError> {
         self.remaining = self
             .remaining
@@ -200,6 +209,11 @@ impl<A> Projection<'_, A> {
 
         let kind = content(element);
         let key = (!inert).then(|| key(element, path));
+        let active_scope = if matches!(kind, NativeKind::Modal(_)) {
+            key.as_ref() == self.active_modal
+        } else {
+            active_scope
+        };
         let disabled = inert
             || key
                 .as_ref()
@@ -217,13 +231,13 @@ impl<A> Projection<'_, A> {
         let inert_children = inert || matches!(element.kind, ElementKind::ToastLane);
         for (index, child) in element.children.iter().enumerate() {
             path.push(index);
-            children.push(self.node(child, path, inert_children)?);
+            children.push(self.node(child, path, inert_children, active_scope)?);
             path.pop();
         }
         let mut overlays = Vec::new();
         for (index, child) in element.overlays.iter().enumerate() {
             path.extend([usize::MAX, index]);
-            overlays.push(self.node(child, path, inert)?);
+            overlays.push(self.node(child, path, inert, active_scope)?);
             path.truncate(path.len() - 2);
         }
         let layout = &element.layout;
@@ -251,6 +265,7 @@ impl<A> Projection<'_, A> {
             hint: element.hint.as_deref(),
             children,
             overlays,
+            scroll_eligible: active_scope && !disabled,
         })
     }
 }
@@ -287,9 +302,10 @@ fn content<A>(element: &Element<A>) -> NativeKind<'_> {
         | ElementKind::Card(title)
         | ElementKind::Section(title)
         | ElementKind::FormRow(title) => NativeKind::Panel(title),
-        ElementKind::Viewport(column, row) => NativeKind::Viewport {
+        ElementKind::Viewport(column, row, native) => NativeKind::Viewport {
             column: *column,
             row: *row,
+            native: native.as_ref(),
         },
         ElementKind::Divider => NativeKind::Divider,
         ElementKind::Progress { label, .. } | ElementKind::ProgressSteps { label, .. } => {
@@ -337,10 +353,19 @@ pub struct NativeHitMap {
     stamp: u64,
     regions: Vec<PaintedTarget>,
     visibility: BTreeMap<Key, bool>,
+    viewports: Vec<NativeViewportRegion>,
 }
 
 impl NativeHitMap {
     pub fn new(scene: &NativeScene<'_>, regions: &[PaintedTarget]) -> Result<Self, NativeHitError> {
+        Self::with_viewports(scene, regions, Vec::new())
+    }
+
+    fn with_viewports(
+        scene: &NativeScene<'_>,
+        regions: &[PaintedTarget],
+        viewports: Vec<NativeViewportRegion>,
+    ) -> Result<Self, NativeHitError> {
         if regions.len() > MAX_UI_ELEMENTS {
             return Err(NativeHitError::TooManyTargets);
         }
@@ -361,6 +386,7 @@ impl NativeHitMap {
             stamp: scene.stamp,
             regions: regions.to_vec(),
             visibility,
+            viewports,
         })
     }
 
@@ -385,6 +411,21 @@ impl NativeHitMap {
             .rev()
             .find(|target| target.bounds.contains(x, y) && target.clip.contains(x, y))
             .map(|target| &target.key)
+    }
+
+    pub(super) fn scroll_at(&self, x: i32, y: i32, delta: i32) -> Option<NativeViewportScroll> {
+        self.viewports
+            .iter()
+            .rev()
+            .find(|region| region.clip.contains(x, y))?
+            .scroll(delta)
+    }
+
+    pub(super) fn page(&self, key: &Key, down: bool) -> Option<NativeViewportScroll> {
+        self.viewports
+            .iter()
+            .find(|region| &region.key == key)?
+            .page(down)
     }
 }
 

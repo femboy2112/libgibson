@@ -146,7 +146,7 @@ impl SoftwareRenderer {
                     })
             },
         )?;
-        let map = NativeHitMap::new(scene, &list.targets())?;
+        let map = list.hit_map()?;
         let focus = focus(&map);
         framebuffer.pixels.fill(palette.background);
         let mut canvas = Canvas {
@@ -521,6 +521,9 @@ fn blend(base: u32, layer: u32, alpha: u8) -> u32 {
     let channel = |a, b| ((u32::from(a) * (255 - alpha) + u32::from(b) * alpha + 127) / 255) as u8;
     pack(channel(r, lr), channel(g, lg), channel(b, lb))
 }
+
+#[cfg(test)]
+mod viewport_tests;
 
 #[cfg(test)]
 mod tests {

@@ -1041,7 +1041,7 @@ fn lower_role<A>(
                 .percent_width(100.0)
                 .percent_height(100.0)
         }
-        ElementKind::Viewport(x, y) => Node::viewport(*x, *y).children(children),
+        ElementKind::Viewport(x, y, _) => Node::viewport(*x, *y).children(children),
         ElementKind::Raw(raw) => {
             let mut n = without_hit_tags((**raw).clone());
             n.children.extend(children);

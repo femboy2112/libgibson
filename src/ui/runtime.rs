@@ -7,7 +7,7 @@ use super::compile::{
 use super::element::{Element, Key};
 use super::interaction::{EventOutcome, Interaction, InteractionMap, UiError};
 use super::motion::{MotionPlan, MotionPreference, MotionRole};
-use super::native::{NativeFrameId, NativeHitMap, NativeScene};
+use super::native::{NativeFrameId, NativeHitMap, NativeScene, NativeViewportScroll};
 use super::skin::{skins, ResolvedSkin, Skin, UiEnvironment};
 use crate::focus::{FocusId, FocusRing};
 use crate::glyph::detect_glyph_mode_from_env;
@@ -224,6 +224,28 @@ impl<A: Clone> UiRuntime<A> {
     /// in the renderer's current native hit map. Focus emits no action.
     pub fn set_native_focus(&mut self, map: &NativeHitMap, key: &Key) -> bool {
         self.native_stamp == Some(map.stamp()) && map.is_visible(key) && self.set_focus(key)
+    }
+
+    /// Propose scrolling the painted viewport under the pointer, without moving focus.
+    pub fn scroll_native(
+        &self,
+        map: &NativeHitMap,
+        x: i32,
+        y: i32,
+        delta: i32,
+    ) -> Option<NativeViewportScroll> {
+        if self.native_stamp != Some(map.stamp()) {
+            return None;
+        }
+        map.scroll_at(x, y, delta)
+    }
+
+    /// Propose a page move when the current focus is the painted viewport itself.
+    pub fn page_native(&self, map: &NativeHitMap, down: bool) -> Option<NativeViewportScroll> {
+        if self.native_stamp != Some(map.stamp()) {
+            return None;
+        }
+        map.page(self.focus().filter(|key| map.is_visible(key))?, down)
     }
 
     /// Route normalized native keyboard or paste input for a current, submitted

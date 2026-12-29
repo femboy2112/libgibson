@@ -1,7 +1,11 @@
 //! Logical layout for native scenes, using the same flexbox solver as the terminal
 //! adapter with independent geometry and caller-supplied text measurement.
 
-use super::{LogicalRect, NativeKind, NativeNode, NativeScene, PaintedTarget};
+use super::viewport::{NativeViewportRegion, ViewportBlock};
+use super::{
+    LogicalRect, NativeHitError, NativeHitMap, NativeKind, NativeNode, NativeScene, NativeViewport,
+    NativeViewportPosition, PaintedTarget,
+};
 use crate::TextAreaState;
 use std::borrow::Cow;
 use taffy::geometry::{Point, Rect, Size};
@@ -76,12 +80,14 @@ pub struct PlacedNode<'scene, 'tree> {
     pub label: Option<PlacedText<'scene>>,
     /// The inherited clip behind a modal surface, for drawing a scrim.
     pub backdrop: Option<LogicalRect>,
+    pub viewport: Option<NativeViewport>,
     descendants_end: usize,
 }
 
 /// The resolved items and target rectangles for one layout. Key names play
 /// no part in measurement, arrangement or paint order.
 pub struct NativeDisplayList<'scene, 'tree> {
+    scene: &'scene NativeScene<'tree>,
     items: Vec<PlacedNode<'scene, 'tree>>,
 }
 
@@ -101,13 +107,7 @@ impl<'scene, 'tree> NativeDisplayList<'scene, 'tree> {
                 if !item.node.is_target || item.node.disabled {
                     return None;
                 }
-                let covered = self.items[item.descendants_end..].iter().any(|later| {
-                    opaque(later.node.kind) && item.clip.overlaps(later.clip)
-                        || later
-                            .backdrop
-                            .is_some_and(|bounds| item.clip.overlaps(bounds))
-                });
-                if covered {
+                if self.covered(item) {
                     return None;
                 }
                 Some(PaintedTarget {
@@ -117,6 +117,36 @@ impl<'scene, 'tree> NativeDisplayList<'scene, 'tree> {
                 })
             })
             .collect()
+    }
+
+    /// Bind activation and scroll regions to the scene that generated this list.
+    pub fn hit_map(&self) -> Result<NativeHitMap, NativeHitError> {
+        let viewports = self
+            .items
+            .iter()
+            .filter_map(|item| {
+                let viewport = item.viewport.as_ref()?;
+                let key = item.node.key.as_ref()?;
+                if !item.node.scroll_eligible || self.covered(item) {
+                    return None;
+                }
+                Some(NativeViewportRegion {
+                    key: key.clone(),
+                    clip: item.clip,
+                    viewport: viewport.clone(),
+                })
+            })
+            .collect();
+        NativeHitMap::with_viewports(self.scene, &self.targets(), viewports)
+    }
+
+    fn covered(&self, item: &PlacedNode<'_, '_>) -> bool {
+        self.items[item.descendants_end..].iter().any(|later| {
+            opaque(later.node.kind) && item.clip.overlaps(later.clip)
+                || later
+                    .backdrop
+                    .is_some_and(|bounds| item.clip.overlaps(bounds))
+        })
     }
 }
 
@@ -183,6 +213,7 @@ pub fn arrange<'scene, 'tree>(
     layout.measure_tree(&mut flex, root.id, viewport)?;
     layout.place(&flex, root, Point { x: 0.0, y: 0.0 }, viewport, false)?;
     Ok(NativeDisplayList {
+        scene,
         items: layout.items,
     })
 }
@@ -401,6 +432,24 @@ impl<'scene, 'tree> Arrange<'scene, 'tree, '_> {
         if clip.width == 0 || clip.height == 0 {
             return Ok(());
         }
+        let viewport = match entry.node.kind {
+            NativeKind::Viewport {
+                native: Some(position),
+                ..
+            } => Some(scroll_geometry(flex, &entry, position, bounds.height)?),
+            _ => None,
+        };
+        let children_origin = match entry.node.kind {
+            NativeKind::Viewport { column, row, .. } => Point {
+                x: location.x - column as f32 * f32::from(self.metrics.column),
+                y: location.y
+                    - viewport.as_ref().map_or_else(
+                        || row as f32 * f32::from(self.metrics.line),
+                        |scroll| scroll.offset as f32,
+                    ),
+            },
+            _ => location,
+        };
         let label = entry
             .label
             .map(|(id, label)| {
@@ -421,15 +470,9 @@ impl<'scene, 'tree> Arrange<'scene, 'tree, '_> {
             label,
             backdrop: (overlay && matches!(entry.node.kind, NativeKind::Modal(_)))
                 .then_some(parent_clip),
+            viewport,
             descendants_end: 0,
         });
-        let children_origin = match entry.node.kind {
-            NativeKind::Viewport { column, row } => Point {
-                x: location.x - column as f32 * f32::from(self.metrics.column),
-                y: location.y - row as f32 * f32::from(self.metrics.line),
-            },
-            _ => location,
-        };
         for child in entry.children {
             self.place(flex, child, children_origin, clip, false)?;
         }
@@ -467,6 +510,48 @@ impl<'scene, 'tree> Arrange<'scene, 'tree, '_> {
         };
         self.place(&flex, entry, parent, clip, true)
     }
+}
+
+fn scroll_geometry(
+    flex: &FlexTree<'_>,
+    viewport: &Entry<'_, '_>,
+    position: &NativeViewportPosition,
+    height: u32,
+) -> Result<NativeViewport, TaffyError> {
+    let Some(content) = viewport.children.first() else {
+        return Ok(NativeViewport::new(position, height, 0, Vec::new()));
+    };
+    let shape = flex.layout(content.id)?;
+    let extent = bounded_offset((shape.location.y + shape.size.height).round());
+    let mut blocks = Vec::new();
+    for child in &content.children {
+        let Some(key) = child
+            .node
+            .key
+            .as_ref()
+            .filter(|key| !matches!(key, super::Key::Path(_)))
+        else {
+            continue;
+        };
+        let block = flex.layout(child.id)?;
+        let top = bounded_offset((shape.location.y + block.location.y).round());
+        let bottom =
+            bounded_offset((shape.location.y + block.location.y + block.size.height).round());
+        let height = bottom.min(extent).saturating_sub(top);
+        if height > 0 {
+            blocks.push(ViewportBlock {
+                key: key.clone(),
+                top,
+                height,
+            });
+        }
+    }
+    Ok(NativeViewport::new(position, height, extent, blocks))
+}
+
+fn bounded_offset(value: f32) -> u32 {
+    // Layout positions remain exactly representable when translated back to f32.
+    value.clamp(0.0, 16_777_216.0) as u32
 }
 
 fn sanitize_measure(value: f32) -> f32 {

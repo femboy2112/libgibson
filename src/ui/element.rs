@@ -1,6 +1,7 @@
 //! Semantic intent and ordinary Rust builders. No renderer or terminal ownership.
 use super::compile::{BuildCx, PresentationCx};
 use super::motion::MotionRole;
+use super::native::NativeViewportPosition;
 use super::style::{ControlAppearance, Density, Elevation, Emphasis, Tone};
 use crate::{Event, Node, Surface, SurfaceFx, TextAreaState, TextInputState};
 use std::fmt;
@@ -116,7 +117,7 @@ pub(crate) enum ElementKind {
     Modal(String),
     Toast(String),
     ToastLane,
-    Viewport(i32, i32),
+    Viewport(i32, i32, Option<NativeViewportPosition>),
     // Boxed: a bare `Node` (which carries an optional pixel source) makes this the largest
     // variant by far; boxing keeps `ElementKind` small (clippy::large_enum_variant).
     Raw(Box<Node>),
@@ -268,6 +269,14 @@ impl<A> Element<A> {
     /// Route unhandled events to a focused custom control, e.g. a viewport.
     pub fn on_event(mut self, action: impl Fn(Event) -> A + 'static) -> Self {
         self.on_event = Some(Arc::new(action));
+        self
+    }
+    /// Opt a [`viewport`] into clamped native vertical scrolling. Its terminal
+    /// offsets and the native horizontal offset still use the original cell hints.
+    pub fn native_scroll(mut self, position: NativeViewportPosition) -> Self {
+        if let ElementKind::Viewport(_, _, native) = &mut self.kind {
+            *native = Some(position);
+        }
         self
     }
     pub fn on_dismiss(mut self, action: A) -> Self {
@@ -958,7 +967,7 @@ pub fn toast_lane<A>(toasts: impl IntoIterator<Item = Element<A>>) -> Element<A>
     Element::new(ElementKind::ToastLane).children(toasts)
 }
 pub fn viewport<A>(x: i32, y: i32) -> Element<A> {
-    Element::new(ElementKind::Viewport(x, y))
+    Element::new(ElementKind::Viewport(x, y, None))
 }
 /// Imports a visual node subtree, preserving its layout and paint content.
 ///
