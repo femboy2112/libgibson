@@ -12,7 +12,7 @@ binary=$(realpath -- "$1")
 output=$(realpath -m -- "$2")
 xdotool=${XDOTOOL:-xdotool}
 [[ -n ${DISPLAY:-} ]] || { printf 'An X11 DISPLAY is required\n' >&2; exit 69; }
-for command in "$xdotool" xwininfo import identify tesseract timeout sha256sum; do
+for command in "$xdotool" xwininfo import identify convert tesseract timeout sha256sum; do
   command -v "$command" >/dev/null || { printf 'Missing tool %s\n' "$command" >&2; exit 69; }
 done
 # Refuse to replace a prior receipt directory.
@@ -59,7 +59,9 @@ key() {
 
 click() {
   focused_window
-  timeout 3 "$xdotool" mousemove --window "$window" "$1" "$2" click 1
+  timeout 3 "$xdotool" mousemove --window "$window" "$1" "$2"
+  sleep 0.08
+  timeout 3 "$xdotool" click --delay 0 1
 }
 
 capture() {
@@ -67,19 +69,26 @@ capture() {
 }
 
 wait_text() {
-  local pattern=$1 expected_width=$2 expected_height=$3
+  local pattern=$1 expected_width=$2 expected_height=$3 crop=${4:-}
   local size='' attempt
   for ((attempt = 0; attempt < 30; attempt++)); do
     kill -0 "$pid" 2>/dev/null || fail "fixture exited while waiting for $pattern"
     if capture "$probe" 2>/dev/null; then
       size=$(identify -format '%w %h' "$probe")
       if [[ $size == "$expected_width $expected_height" ]]; then
-        tesseract "$probe" stdout --psm 11 2>/dev/null >"$output/.ocr.txt"
+        if [[ $crop ]]; then
+          convert "$probe" -crop "$crop" +repage -resize 300% -colorspace Gray -negate png:- |
+            tesseract stdin stdout --psm 6 2>/dev/null >"$output/.ocr.txt"
+        else
+          tesseract "$probe" stdout --psm 11 2>/dev/null >"$output/.ocr.txt"
+        fi
         grep -qiE -- "$pattern" "$output/.ocr.txt" && return
       fi
     fi
     sleep 0.05
   done
+  [[ ! -s $probe ]] || cp -- "$probe" "$output/$route-failed-frame.png"
+  [[ ! -s $output/.ocr.txt ]] || cp -- "$output/.ocr.txt" "$output/$route-failed-ocr.txt"
   fail "expected $pattern at ${expected_width}x${expected_height}, got $size"
 }
 
@@ -168,12 +177,13 @@ click_label Inspect
 wait_text 'Awaiting a decision' "$width" "$height"
 read -r background_x background_y < <(awk '$1 == "Inspect" {print $2, $3}' "$output/$route-x11.txt")
 click_label Review
-wait_text 'Decline' "$width" "$height"
+wait_text 'Decline' "$width" "$height" 61x24+280+323
 snapshot decision
 # Outside the modal, a real press/release leaves its decision intact.
 click "$background_x" "$background_y"
-wait_text 'Decline' "$width" "$height"
-click_label Decline
+wait_text 'Decline' "$width" "$height" 61x24+280+323
+# Verify the visible label above before using its interior as the click point.
+click 310 336
 wait_text 'Decision recorded' "$width" "$height"
 snapshot declined
 close_fixture
@@ -183,7 +193,7 @@ enter_draft_and_resize
 key Shift+Tab Shift+Tab Shift+Tab Return
 wait_text 'Awaiting a decision' "$width" "$height"
 key Tab Tab Tab Return
-wait_text 'Decline' "$width" "$height"
+wait_text 'Decline' "$width" "$height" 61x24+280+323
 snapshot decision
 key Return
 wait_text 'Decision recorded' "$width" "$height"
