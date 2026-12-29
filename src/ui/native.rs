@@ -17,6 +17,8 @@ use std::fmt;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
+pub mod layout;
+
 static NEXT_STAMP: AtomicU64 = AtomicU64::new(1);
 
 /// A host's view identity and presentation revision.

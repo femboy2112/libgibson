@@ -1,9 +1,11 @@
-//! Opt-in experimental desktop loop and shell for the Gibson World forcing fixture.
+//! Opt-in experimental desktop loop and CPU renderer for semantic Gibson worlds.
 //!
 //! The `x11` feature is isolated in this package. The caller owns all application
-//! state, protocol, and action validation. The shell paints the fixture's named
-//! regions from the existing semantic tree and reports only painted action keys.
+//! state, protocol, and action validation. The shell paints the semantic tree
+//! and reports action keys from its current presentation.
 pub use gibson;
+#[cfg(feature = "software")]
+pub mod software;
 use gibson::ui::{Control, Element};
 use std::time::Duration;
 
@@ -23,6 +25,15 @@ pub trait DesktopWorld {
 
     fn high_contrast(&self) -> bool {
         false
+    }
+
+    #[cfg(feature = "software")]
+    fn palette(&self) -> software::Palette {
+        if self.high_contrast() {
+            software::Palette::high_contrast()
+        } else {
+            software::Palette::default()
+        }
     }
 
     fn poll_interval(&self) -> Option<Duration> {

@@ -8,7 +8,8 @@ license = "MIT OR Apache-2.0"
 
 [features]
 default = []
-x11 = ["dep:cosmic-text", "dep:softbuffer", "dep:winit"]
+software = ["dep:cosmic-text"]
+x11 = ["software", "dep:softbuffer", "dep:winit"]
 
 [dependencies]
 gibson = { package = "libgibson", path = "../.." }

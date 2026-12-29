@@ -1,0 +1,511 @@
+//! CPU renderer shared by native windows and offscreen hosts.
+
+use cosmic_text::{
+    Attrs, Buffer, Color, Family, FontSystem, Metrics, Shaping, SwashCache, Weight, Wrap,
+};
+use gibson::node::FitIntent;
+use gibson::raster::{downscale_area, RgbaRaster};
+use gibson::ui::native::layout::{
+    arrange, intersect, LayoutMetrics, PlacedNode, TextRole, TextWidth,
+};
+use gibson::ui::native::{LogicalRect, NativeHitMap, NativeKind, NativeScene};
+use gibson::ui::{Emphasis, Key, Tone};
+use std::error::Error;
+
+const MAX_PIXELS: u64 = 12_000_000;
+const MAX_TEXT_BYTES: usize = 16_384;
+
+/// RGB colors supplied by the application theme. The renderer uses semantic
+/// roles to choose colors and never examines application identifiers.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Palette {
+    pub background: u32,
+    pub surface: u32,
+    pub border: u32,
+    pub selected: u32,
+    pub accent: u32,
+    pub foreground: u32,
+    pub subdued: u32,
+    pub warning: u32,
+    pub danger: u32,
+    pub success: u32,
+}
+
+impl Default for Palette {
+    fn default() -> Self {
+        Self {
+            background: 0x171a20,
+            surface: 0x22272f,
+            border: 0x535e6c,
+            selected: 0x314b60,
+            accent: 0xa3d7ff,
+            foreground: 0xf3f5f8,
+            subdued: 0xc3cbd7,
+            warning: 0xffd996,
+            danger: 0xffb5b2,
+            success: 0xa3e5b9,
+        }
+    }
+}
+
+impl Palette {
+    pub fn high_contrast() -> Self {
+        Self {
+            background: 0x000000,
+            surface: 0x101010,
+            border: 0xcacaca,
+            selected: 0x00385a,
+            accent: 0x7bd7ff,
+            foreground: 0xffffff,
+            subdued: 0xe5e5e5,
+            ..Self::default()
+        }
+    }
+}
+
+/// The caller retains the RGB buffer. Its dimensions are physical pixels and
+/// the scale maps them to device-independent logical layout units.
+pub struct Framebuffer<'a> {
+    pub pixels: &'a mut [u32],
+    pub width: u32,
+    pub height: u32,
+    pub scale: f64,
+}
+
+pub struct SoftwareRenderer {
+    fonts: FontSystem,
+    glyphs: SwashCache,
+}
+
+impl Default for SoftwareRenderer {
+    fn default() -> Self {
+        Self {
+            fonts: FontSystem::new(),
+            glyphs: SwashCache::new(),
+        }
+    }
+}
+
+impl SoftwareRenderer {
+    pub fn render(
+        &mut self,
+        framebuffer: Framebuffer<'_>,
+        scene: &NativeScene<'_>,
+        focus: Option<&Key>,
+        palette: Palette,
+    ) -> Result<NativeHitMap, Box<dyn Error>> {
+        let count = u64::from(framebuffer.width) * u64::from(framebuffer.height);
+        validate_dimensions(framebuffer.width, framebuffer.height, framebuffer.scale)?;
+        if count != framebuffer.pixels.len() as u64 {
+            return Err("invalid dimensions, scale, or storage for software framebuffer".into());
+        }
+        let logical = |pixels| (f64::from(pixels) / framebuffer.scale).floor() as u32;
+        let viewport = (logical(framebuffer.width), logical(framebuffer.height));
+        let list = arrange(
+            scene,
+            viewport,
+            LayoutMetrics::default(),
+            |role, text, width| {
+                let buffer = shape(&mut self.fonts, role, text, width, 1.0);
+                buffer
+                    .layout_runs()
+                    .fold((0.0_f32, 0.0_f32), |(width, height), run| {
+                        // Round outward before flexbox rounds coordinates.
+                        // Keep the full run on its measured line.
+                        (
+                            width.max(run.line_w.ceil()),
+                            height.max((run.line_top + run.line_height).ceil()),
+                        )
+                    })
+            },
+        )?;
+        framebuffer.pixels.fill(palette.background);
+        let mut canvas = Canvas {
+            buffer: framebuffer,
+            renderer: self,
+            palette,
+        };
+        for item in list.items() {
+            canvas.paint(item, focus);
+        }
+        Ok(NativeHitMap::new(scene, &list.targets())?)
+    }
+}
+
+pub(crate) fn validate_dimensions(
+    width: u32,
+    height: u32,
+    scale: f64,
+) -> Result<(), Box<dyn Error>> {
+    let count = u64::from(width) * u64::from(height);
+    if count == 0 || count > MAX_PIXELS || !(0.25..=8.0).contains(&scale) {
+        return Err("invalid dimensions or scale for software framebuffer".into());
+    }
+    Ok(())
+}
+
+fn shape(
+    fonts: &mut FontSystem,
+    role: TextRole,
+    text: &str,
+    width: TextWidth,
+    scale: f32,
+) -> Buffer {
+    let (size, line_height, family, weight) = match role {
+        TextRole::Heading => (24.0, 31.0, Family::SansSerif, Weight::SEMIBOLD),
+        TextRole::Code => (14.0, 21.0, Family::Monospace, Weight::NORMAL),
+        TextRole::Control => (15.0, 21.0, Family::SansSerif, Weight::MEDIUM),
+        TextRole::Editor | TextRole::Body => (16.0, 24.0, Family::SansSerif, Weight::NORMAL),
+        TextRole::Status => (14.0, 20.0, Family::SansSerif, Weight::NORMAL),
+    };
+    let mut buffer = Buffer::new(fonts, Metrics::new(size * scale, line_height * scale));
+    let width = match width {
+        TextWidth::Intrinsic => None,
+        TextWidth::MinContent => Some(1.0),
+        TextWidth::Wrapped(width) => Some((width * scale).max(1.0)),
+    };
+    buffer.set_wrap(
+        fonts,
+        if width.is_none() {
+            Wrap::None
+        } else {
+            Wrap::WordOrGlyph
+        },
+    );
+    buffer.set_size(fonts, width, None);
+    let text = if text.len() > MAX_TEXT_BYTES {
+        let mut end = MAX_TEXT_BYTES;
+        while !text.is_char_boundary(end) {
+            end -= 1;
+        }
+        std::borrow::Cow::Owned(format!("{}…", &text[..end]))
+    } else {
+        std::borrow::Cow::Borrowed(text)
+    };
+    buffer.set_text(
+        fonts,
+        &text,
+        &Attrs::new().family(family).weight(weight),
+        Shaping::Advanced,
+    );
+    buffer
+}
+
+struct Canvas<'a, 'r> {
+    buffer: Framebuffer<'a>,
+    renderer: &'r mut SoftwareRenderer,
+    palette: Palette,
+}
+
+impl Canvas<'_, '_> {
+    fn paint(&mut self, item: &PlacedNode<'_, '_>, focus: Option<&Key>) {
+        let p = self.palette;
+        let node = item.node;
+        if let Some(bounds) = item.backdrop {
+            self.fill(bounds, 0x000000, 174);
+        }
+        match node.kind {
+            NativeKind::Modal(_)
+            | NativeKind::Panel(_)
+            | NativeKind::Input(..)
+            | NativeKind::Button(_)
+            | NativeKind::Choice(_)
+            | NativeKind::Toggle(_) => {
+                let fill = if node.selected { p.selected } else { p.surface };
+                self.fill(item.clip, fill, 255);
+                let border = if node.error.is_some() {
+                    p.danger
+                } else {
+                    p.border
+                };
+                self.border(item.bounds, item.clip, border, 1);
+            }
+            NativeKind::Divider => self.fill(item.clip, p.border, 255),
+            NativeKind::Image(source, fit) => self.image(item.bounds, item.clip, source, fit),
+            _ => {}
+        }
+        if let Some(label) = &item.label {
+            let color = if node.disabled {
+                p.subdued
+            } else {
+                match node.tone {
+                    Tone::Accent => p.accent,
+                    Tone::Warning => p.warning,
+                    Tone::Danger => p.danger,
+                    Tone::Success => p.success,
+                    _ if matches!(node.emphasis, Emphasis::Faint | Emphasis::Muted) => p.subdued,
+                    _ if label.role == TextRole::Status => p.subdued,
+                    _ => p.foreground,
+                }
+            };
+            self.text(label.bounds, item.clip, &label.text, label.role, color);
+        }
+        if !node.disabled && focus.is_some() && node.key.as_ref() == focus {
+            self.border(item.bounds, item.clip, p.accent, 2);
+        }
+    }
+
+    fn border(&mut self, r: LogicalRect, clip: LogicalRect, color: u32, thickness: u32) {
+        let width = thickness.min(r.width);
+        let height = thickness.min(r.height);
+        for edge in [
+            LogicalRect { height, ..r },
+            LogicalRect {
+                y: r.y + (r.height - height) as i32,
+                height,
+                ..r
+            },
+            LogicalRect { width, ..r },
+            LogicalRect {
+                x: r.x + (r.width - width) as i32,
+                width,
+                ..r
+            },
+        ] {
+            self.fill(intersect(edge, clip), color, 255);
+        }
+    }
+
+    fn fill(&mut self, bounds: LogicalRect, rgb: u32, alpha: u8) {
+        let (x, y, r, b) = self.clipped(bounds);
+        for row in y..b {
+            let offset = row as usize * self.buffer.width as usize;
+            let pixels = &mut self.buffer.pixels[offset + x as usize..offset + r as usize];
+            if alpha == 255 {
+                pixels.fill(rgb);
+            } else {
+                for pixel in pixels {
+                    *pixel = blend(*pixel, rgb, alpha);
+                }
+            }
+        }
+    }
+
+    fn physical(&self, coordinate: i64) -> i32 {
+        (coordinate as f64 * self.buffer.scale).round() as i32
+    }
+
+    fn clipped(&self, bounds: LogicalRect) -> (u32, u32, u32, u32) {
+        let x = |value| self.physical(value).clamp(0, self.buffer.width as i32) as u32;
+        let y = |value| self.physical(value).clamp(0, self.buffer.height as i32) as u32;
+        let (left, top) = (i64::from(bounds.x), i64::from(bounds.y));
+        (
+            x(left),
+            y(top),
+            x(left + i64::from(bounds.width)),
+            y(top + i64::from(bounds.height)),
+        )
+    }
+
+    fn text(
+        &mut self,
+        bounds: LogicalRect,
+        clip: LogicalRect,
+        text: &str,
+        role: TextRole,
+        rgb: u32,
+    ) {
+        let clip = self.clipped(intersect(bounds, clip));
+        if clip.0 == clip.2 || clip.1 == clip.3 {
+            return;
+        }
+        let origin = (
+            self.physical(i64::from(bounds.x)),
+            self.physical(i64::from(bounds.y)),
+        );
+        let renderer = &mut self.renderer;
+        let layout = shape(
+            &mut renderer.fonts,
+            role,
+            text,
+            TextWidth::Wrapped(bounds.width as f32),
+            self.buffer.scale as f32,
+        );
+        let (red, green, blue) = channels(rgb);
+        layout.draw(
+            &mut renderer.fonts,
+            &mut renderer.glyphs,
+            Color::rgb(red, green, blue),
+            |x, y, w, h, color| {
+                let rgb = pack(color.r(), color.g(), color.b());
+                for row in
+                    (origin.1 + y).max(clip.1 as i32)..(origin.1 + y + h as i32).min(clip.3 as i32)
+                {
+                    let offset = row as usize * self.buffer.width as usize;
+                    for col in (origin.0 + x).max(clip.0 as i32)
+                        ..(origin.0 + x + w as i32).min(clip.2 as i32)
+                    {
+                        let target = &mut self.buffer.pixels[offset + col as usize];
+                        *target = blend(*target, rgb, color.a());
+                    }
+                }
+            },
+        );
+    }
+
+    fn image(
+        &mut self,
+        bounds: LogicalRect,
+        clip: LogicalRect,
+        source: &RgbaRaster,
+        fit: FitIntent,
+    ) {
+        let left = self.physical(i64::from(bounds.x));
+        let top = self.physical(i64::from(bounds.y));
+        let width = self.physical(i64::from(bounds.x) + i64::from(bounds.width)) - left;
+        let height = self.physical(i64::from(bounds.y) + i64::from(bounds.height)) - top;
+        let (sw, sh) = (f64::from(source.width()), f64::from(source.height()));
+        if width <= 0 || height <= 0 || sw == 0.0 || sh == 0.0 {
+            return;
+        }
+        let x_scale = f64::from(width) / sw;
+        let y_scale = f64::from(height) / sh;
+        let (ratio, focus) = match fit {
+            FitIntent::Cover => (x_scale.max(y_scale), (0.5, 0.5)),
+            FitIntent::PortraitCrop { focus } => (
+                x_scale.max(y_scale),
+                (unit_position(focus.0), unit_position(focus.1)),
+            ),
+            _ => (x_scale.min(y_scale), (0.5, 0.5)),
+        };
+        let size = ((sw * ratio).round().max(1.0), (sh * ratio).round().max(1.0));
+        let shift = |available: i32, scaled: f64, point: f64| {
+            let delta = f64::from(available) - scaled;
+            if delta >= 0.0 {
+                delta / 2.0
+            } else {
+                (f64::from(available) / 2.0 - scaled * point).clamp(delta, 0.0)
+            }
+        };
+        let x = f64::from(left) + shift(width, size.0, focus.0).round();
+        let y = f64::from(top) + shift(height, size.1, focus.1).round();
+        let (clip_x, clip_y, clip_right, clip_bottom) = self.clipped(clip);
+        let right = (x + size.0).min(f64::from(clip_right)) as i32;
+        let bottom = (y + size.1).min(f64::from(clip_bottom)) as i32;
+        let resized;
+        let source = if ratio < 1.0 {
+            resized = downscale_area(source, size.0 as u16, size.1 as u16);
+            &resized
+        } else {
+            source
+        };
+        let sw = usize::from(source.width());
+        let sh = usize::from(source.height());
+        for row in (y.max(f64::from(clip_y)) as i32)..bottom {
+            let sample_row = (((f64::from(row) - y) * sh as f64 / size.1) as usize).min(sh - 1);
+            let output = row as usize * self.buffer.width as usize;
+            for col in (x.max(f64::from(clip_x)) as i32)..right {
+                let sample_col = (((f64::from(col) - x) * sw as f64 / size.0) as usize).min(sw - 1);
+                let [r, g, b, a] = source.pixels()[sample_row * sw + sample_col];
+                let target = &mut self.buffer.pixels[output + col as usize];
+                *target = blend(*target, pack(r, g, b), a);
+            }
+        }
+    }
+}
+
+fn unit_position(value: f32) -> f64 {
+    if value.is_finite() {
+        f64::from(value.clamp(0.0, 1.0))
+    } else {
+        0.5
+    }
+}
+
+fn channels(rgb: u32) -> (u8, u8, u8) {
+    ((rgb >> 16) as u8, (rgb >> 8) as u8, rgb as u8)
+}
+
+fn pack(r: u8, g: u8, b: u8) -> u32 {
+    (u32::from(r) << 16) | (u32::from(g) << 8) | u32::from(b)
+}
+
+fn blend(base: u32, layer: u32, alpha: u8) -> u32 {
+    let (r, g, b) = channels(base);
+    let (lr, lg, lb) = channels(layer);
+    let alpha = u32::from(alpha);
+    let channel = |a, b| ((u32::from(a) * (255 - alpha) + u32::from(b) * alpha + 127) / 255) as u8;
+    pack(channel(r, lr), channel(g, lg), channel(b, lb))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use gibson::ui::native::NativeFrameId;
+    use gibson::ui::{prelude::*, skins, UiEnvironment, UiRuntime};
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    fn instrument(key: &str, flipped: bool) -> Element<u8> {
+        let mut source = RgbaRaster::new(3, 2);
+        source.set(0, 0, [10, 30, 220, 255]);
+        source.set(1, 0, [210, 160, 10, 255]);
+        source.set(2, 1, [22, 200, 110, 255]);
+        let plate = pixel_image(Arc::new(source), (3, 2));
+        let control = button("Toggle vector field").key(key).on_press(7);
+        let pane = panel("Instrument Δ");
+        let pane = if flipped {
+            pane.child(control).child(plate)
+        } else {
+            pane.child(plate).child(control)
+        };
+        screen().child(pane)
+    }
+
+    #[test]
+    fn offscreen_pixels_and_actions_follow_tree_geometry_instead_of_key_names() {
+        let mut rasterizer = SoftwareRenderer::default();
+        let mut runtime = UiRuntime::new(skins::BLACK_ICE);
+        let mut draw = |key: &str, order: bool, revision| {
+            let tree = instrument(key, order);
+            let scene = runtime
+                .native_frame(
+                    &tree,
+                    UiEnvironment::default(),
+                    Duration::ZERO,
+                    NativeFrameId { view: 1, revision },
+                )
+                .unwrap();
+            let mut pixels = vec![0; 420 * 180];
+            let map = rasterizer
+                .render(
+                    Framebuffer {
+                        pixels: &mut pixels,
+                        width: 420,
+                        height: 180,
+                        scale: 1.0,
+                    },
+                    &scene,
+                    None,
+                    Palette::default(),
+                )
+                .unwrap();
+            assert!(
+                pixels.contains(&0x0a1edc)
+                    && pixels.contains(&0xd2a00a)
+                    && pixels.contains(&0x16c86e)
+            );
+            let point = (0..180)
+                .flat_map(|y| (0..420).map(move |x| (x, y)))
+                .find(|&(x, y)| map.target_at(x, y) == Some(&Key::named(key)))
+                .unwrap();
+            assert_eq!(runtime.activate_native(&map, point.0, point.1).actions, [7]);
+            (pixels, point)
+        };
+        let (original, original_control) = draw("spore/ζ", false, 1);
+        let (renamed, renamed_control) = draw("field-y[2]", false, 2);
+        let (reordered, reordered_control) = draw("field-y[2]", true, 3);
+        assert_eq!(original, renamed);
+        assert_eq!(original_control, renamed_control);
+        assert_ne!(original, reordered);
+        assert_ne!(original_control, reordered_control);
+    }
+
+    #[test]
+    fn rejects_out_of_budget_framebuffers_and_invalid_dpi() {
+        assert!(validate_dimensions(12000, 12000, 1.0).is_err());
+        assert!(validate_dimensions(100, 100, f64::NAN).is_err());
+        assert!(validate_dimensions(100, 0, 1.0).is_err());
+        assert!(validate_dimensions(100, 100, 2.0).is_ok());
+    }
+}

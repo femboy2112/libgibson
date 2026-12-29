@@ -12,7 +12,7 @@ binary=$(realpath -- "$1")
 output=$(realpath -m -- "$2")
 xdotool=${XDOTOOL:-xdotool}
 [[ -n ${DISPLAY:-} ]] || { printf 'An X11 DISPLAY is required\n' >&2; exit 69; }
-for command in "$xdotool" xwininfo import identify convert timeout sha256sum; do
+for command in "$xdotool" xwininfo import identify tesseract timeout sha256sum; do
   command -v "$command" >/dev/null || { printf 'Missing tool %s\n' "$command" >&2; exit 69; }
 done
 # Refuse to replace a prior receipt directory.
@@ -33,7 +33,7 @@ cleanup() {
     kill "$pid" 2>/dev/null || true
     wait "$pid" 2>/dev/null || true
   fi
-  rm -f -- "$probe"
+  rm -f -- "$probe" "$output/.ocr.txt"
   exit "$status"
 }
 trap cleanup EXIT
@@ -66,25 +66,36 @@ capture() {
   timeout 3 import -window "$window" +repage -strip "png24:$1"
 }
 
-wait_pixel() {
-  local description=$1 expected_width=$2 expected_height=$3 x=$4 y=$5 color=$6
-  local size='' pixel='' attempt
-  for ((attempt = 0; attempt < 40; attempt++)); do
-    kill -0 "$pid" 2>/dev/null || fail "fixture exited while waiting for $description"
+wait_text() {
+  local pattern=$1 expected_width=$2 expected_height=$3
+  local size='' attempt
+  for ((attempt = 0; attempt < 30; attempt++)); do
+    kill -0 "$pid" 2>/dev/null || fail "fixture exited while waiting for $pattern"
     if capture "$probe" 2>/dev/null; then
       size=$(identify -format '%w %h' "$probe")
       if [[ $size == "$expected_width $expected_height" ]]; then
-        pixel=$(convert "$probe" -format "%[hex:p{$x,$y}]" info:)
-        [[ ${pixel^^} == "$color" ]] && return
+        tesseract "$probe" stdout --psm 11 2>/dev/null >"$output/.ocr.txt"
+        grep -qiE -- "$pattern" "$output/.ocr.txt" && return
       fi
     fi
     sleep 0.05
   done
-  fail "$description expected ${expected_width}x${expected_height} color $color at ($x,$y), got $size color $pixel"
+  fail "expected $pattern at ${expected_width}x${expected_height}, got $size"
+}
+
+click_label() {
+  local word=$1 position
+  capture "$probe"
+  position=$(tesseract "$probe" stdout --psm 11 tsv 2>/dev/null |
+    awk -F '\t' -v word="$word" '$12 == word && !hit {print $7+int($9/2), $8+int($10/2); hit=1}')
+  [[ $position =~ ^[0-9]+\ [0-9]+$ ]] || fail "could not locate visible label $word"
+  read -r x y <<<"$position"
+  printf '%s %s %s\n' "$word" "$x" "$y" >>"$output/$route-x11.txt"
+  click "$x" "$y"
 }
 
 snapshot() {
-  # wait_pixel already captured an actual drawable in the required state.
+  # wait_text captured the actual X11 drawable and confirmed its state.
   cp -- "$probe" "$output/$route-$1.png"
 }
 
@@ -107,7 +118,7 @@ open_fixture() {
   timeout 4 "$xdotool" windowactivate --sync "$window" || fail 'window manager refused focus'
   focused_window
   timeout 4 "$xdotool" windowsize --sync "$window" "$width" "$height" || fail 'wide resize failed'
-  wait_pixel 'wide frame' "$width" "$height" 0 0 15121D
+  wait_text 'Write a message' "$width" "$height"
   printf 'window_id=%s wide=%sx%s compact=640x400\n' "$window" "$width" "$height" >"$output/$route-x11.txt"
 }
 
@@ -135,45 +146,47 @@ close_fixture() {
 
 enter_draft_and_resize() {
   if [[ $route == pointer ]]; then
-    click 95 510
+    click_label Write
   else
     key Tab Tab Tab Tab
   fi
-  wait_pixel 'draft focus' "$width" "$height" 38 491 F3CF8F
   focused_window
-  timeout 8 "$xdotool" type --clearmodifiers --delay 75 "$draft"
+  timeout 10 "$xdotool" type --clearmodifiers --delay 75 "$draft"
+  wait_text "$draft" "$width" "$height"
   timeout 4 "$xdotool" windowsize --sync "$window" 640 400 || fail 'compact resize failed'
-  wait_pixel 'compact draft focus' 640 400 14 345 F3CF8F
+  wait_text "$draft" 640 400
   snapshot compact-draft
   timeout 4 "$xdotool" windowsize --sync "$window" "$width" "$height" || fail 'wide restore failed'
-  wait_pixel 'restored draft focus' "$width" "$height" 38 491 F3CF8F
+  wait_text "$draft" "$width" "$height"
   snapshot restored-draft
 }
 
 open_fixture pointer
 snapshot wide
 enter_draft_and_resize
-click 165 98
-wait_pixel 'Inspect selection' "$width" "$height" 129 80 473464
-click 85 363
-wait_pixel 'decision frame' "$width" "$height" 257 387 C3A2FF
+click_label Inspect
+wait_text 'Awaiting a decision' "$width" "$height"
+read -r background_x background_y < <(awk '$1 == "Inspect" {print $2, $3}' "$output/$route-x11.txt")
+click_label Review
+wait_text 'Decline' "$width" "$height"
 snapshot decision
-click 71 98
-wait_pixel 'modal blocks background navigation' "$width" "$height" 257 387 C3A2FF
-click 323 352
-wait_pixel 'decision closed by pointer' "$width" "$height" 257 387 15121D
+# Outside the modal, a real press/release leaves its decision intact.
+click "$background_x" "$background_y"
+wait_text 'Decline' "$width" "$height"
+click_label Decline
+wait_text 'Decision recorded' "$width" "$height"
 snapshot declined
 close_fixture
 
 open_fixture keyboard
 enter_draft_and_resize
 key Shift+Tab Shift+Tab Shift+Tab Return
-wait_pixel 'Inspect selection' "$width" "$height" 129 80 473464
+wait_text 'Awaiting a decision' "$width" "$height"
 key Tab Tab Tab Return
-wait_pixel 'decision frame' "$width" "$height" 257 387 C3A2FF
+wait_text 'Decline' "$width" "$height"
 snapshot decision
 key Return
-wait_pixel 'decision closed by keyboard' "$width" "$height" 257 387 15121D
+wait_text 'Decision recorded' "$width" "$height"
 snapshot declined
 close_fixture
 
