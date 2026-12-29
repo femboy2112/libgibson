@@ -1,6 +1,4 @@
 mod fixture;
-#[cfg(all(feature = "x11", target_os = "linux"))]
-mod native;
 
 use fixture::Fixture;
 use gibson::input::{Event, KeyCode};
@@ -27,7 +25,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     match std::env::args().nth(1).as_deref() {
         Some("--terminal") => terminal().map_err(Into::into),
         #[cfg(all(feature = "x11", target_os = "linux"))]
-        Some("--native") => native::run(),
+        Some("--native") => {
+            let state = gibson_world_desktop::run(Fixture::new())?;
+            eprintln!("{}", state.receipt());
+            Ok(())
+        }
         _ => Err(
             "usage: gibson-world-desktop --terminal | --native (Linux with --features x11)".into(),
         ),

@@ -45,10 +45,6 @@ impl Fixture {
         }
     }
 
-    pub fn high_contrast(&self) -> bool {
-        self.high_contrast
-    }
-
     pub fn apply(&mut self, message: Message) -> Control {
         match message {
             Message::Navigate(destination) => self.destination = destination,
@@ -205,4 +201,24 @@ fn test_image() -> RgbaRaster {
         }
     }
     image
+}
+
+impl gibson_world_desktop::DesktopWorld for Fixture {
+    type Action = Message;
+
+    fn title(&self) -> &str {
+        "Gibson World · Native fixture"
+    }
+
+    fn tree(&self, wide: bool) -> Element<Message> {
+        self.tree(wide)
+    }
+
+    fn apply(&mut self, message: Message) -> Control {
+        self.apply(message)
+    }
+
+    fn high_contrast(&self) -> bool {
+        self.high_contrast
+    }
 }

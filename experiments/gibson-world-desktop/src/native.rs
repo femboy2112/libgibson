@@ -1,7 +1,7 @@
 mod paint;
 
 use self::paint::{paint, Canvas, Typography};
-use crate::fixture::{Fixture, Message};
+use crate::DesktopWorld;
 use gibson::input::{Event, KeyCode, KeyEvent, KeyModifiers};
 use gibson::ui::native::{NativeFrameId, NativeHitMap};
 use gibson::ui::{skins, Control, Key as TargetKey, MotionPreference, UiEnvironment, UiRuntime};
@@ -12,18 +12,17 @@ use std::time::Instant;
 use winit::application::ApplicationHandler;
 use winit::dpi::{LogicalSize, PhysicalPosition};
 use winit::event::{ElementState, Ime, MouseButton, WindowEvent};
-use winit::event_loop::{ActiveEventLoop, EventLoop};
+use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
 use winit::keyboard::{Key, ModifiersState, NamedKey};
 use winit::window::{Window, WindowId};
 
-pub fn run() -> Result<(), Box<dyn Error>> {
+pub fn run<W: DesktopWorld + 'static>(world: W) -> Result<W, Box<dyn Error>> {
     let event_loop = EventLoop::new()?;
-    let mut app = Desktop::new();
+    let mut app = Desktop::new(world);
     event_loop.run_app(&mut app)?;
-    eprintln!("{} frames={}", app.fixture.receipt(), app.revision);
     match app.failure {
         Some(error) => Err(error),
-        None => Ok(()),
+        None => Ok(app.world),
     }
 }
 
@@ -32,9 +31,9 @@ struct Display {
     surface: softbuffer::Surface<Rc<Window>, Rc<Window>>,
 }
 
-struct Desktop {
-    fixture: Fixture,
-    runtime: UiRuntime<Message>,
+struct Desktop<W: DesktopWorld> {
+    world: W,
+    runtime: UiRuntime<W::Action>,
     typography: Typography,
     display: Option<Display>,
     presented: Option<NativeHitMap>,
@@ -44,14 +43,15 @@ struct Desktop {
     composing: bool,
     focused: bool,
     start: Instant,
+    next_poll: Instant,
     revision: u64,
     failure: Option<Box<dyn Error>>,
 }
 
-impl Desktop {
-    fn new() -> Self {
+impl<W: DesktopWorld> Desktop<W> {
+    fn new(world: W) -> Self {
         Self {
-            fixture: Fixture::new(),
+            world,
             runtime: UiRuntime::new(skins::BLACK_ICE),
             typography: Typography::new(),
             display: None,
@@ -62,6 +62,7 @@ impl Desktop {
             composing: false,
             focused: false,
             start: Instant::now(),
+            next_poll: Instant::now(),
             revision: 0,
             failure: None,
         }
@@ -69,7 +70,7 @@ impl Desktop {
 
     fn create_display(&mut self, event_loop: &ActiveEventLoop) -> Result<(), Box<dyn Error>> {
         let attributes = Window::default_attributes()
-            .with_title("Gibson World · Native fixture")
+            .with_title(self.world.title())
             .with_inner_size(LogicalSize::new(1160, 700))
             .with_min_inner_size(LogicalSize::new(400, 236));
         let window = Rc::new(event_loop.create_window(attributes)?);
@@ -100,7 +101,7 @@ impl Desktop {
         let scale = display.window.scale_factor();
         let width = (f64::from(size.width) / scale) as u32;
         let height = (f64::from(size.height) / scale) as u32;
-        let tree = self.fixture.tree(width >= 760 && height >= 430);
+        let tree = self.world.tree(width >= 760 && height >= 430);
         let environment = UiEnvironment {
             motion: MotionPreference::None,
             ..UiEnvironment::default()
@@ -128,7 +129,7 @@ impl Desktop {
             width,
             height,
             self.runtime.focus().filter(|_| self.focused),
-            self.fixture.high_contrast(),
+            self.world.high_contrast(),
         );
         let presented = NativeHitMap::new(&scene, &targets)?;
         display.window.pre_present_notify();
@@ -147,9 +148,9 @@ impl Desktop {
         ))
     }
 
-    fn apply(&mut self, event_loop: &ActiveEventLoop, messages: Vec<Message>) {
+    fn apply(&mut self, event_loop: &ActiveEventLoop, messages: Vec<W::Action>) {
         for message in messages {
-            if self.fixture.apply(message) == Control::Quit {
+            if self.world.apply(message) == Control::Quit {
                 self.presented = None;
                 event_loop.exit();
                 return;
@@ -176,7 +177,7 @@ impl Desktop {
     }
 }
 
-impl ApplicationHandler for Desktop {
+impl<W: DesktopWorld> ApplicationHandler for Desktop<W> {
     fn resumed(&mut self, event_loop: &ActiveEventLoop) {
         if self.display.is_none() {
             match self.create_display(event_loop) {
@@ -187,6 +188,21 @@ impl ApplicationHandler for Desktop {
                 }
             }
         }
+    }
+
+    fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
+        let Some(interval) = self.world.poll_interval() else {
+            event_loop.set_control_flow(ControlFlow::Wait);
+            return;
+        };
+        let now = Instant::now();
+        if now >= self.next_poll {
+            self.next_poll = now + interval.max(std::time::Duration::from_millis(16));
+            if self.world.poll() {
+                self.redraw(event_loop);
+            }
+        }
+        event_loop.set_control_flow(ControlFlow::WaitUntil(self.next_poll));
     }
 
     fn window_event(&mut self, event_loop: &ActiveEventLoop, id: WindowId, event: WindowEvent) {
