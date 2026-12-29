@@ -1,6 +1,4 @@
-mod paint;
-
-use self::paint::{paint, Canvas, Typography};
+use crate::software::{Framebuffer, SoftwareRenderer};
 use crate::DesktopWorld;
 use gibson::input::{Event, KeyCode, KeyEvent, KeyModifiers};
 use gibson::ui::native::{NativeFrameId, NativeHitMap};
@@ -34,7 +32,7 @@ struct Display {
 struct Desktop<W: DesktopWorld> {
     world: W,
     runtime: UiRuntime<W::Action>,
-    typography: Typography,
+    renderer: SoftwareRenderer,
     display: Option<Display>,
     presented: Option<NativeHitMap>,
     pointer: Option<PhysicalPosition<f64>>,
@@ -53,7 +51,7 @@ impl<W: DesktopWorld> Desktop<W> {
         Self {
             world,
             runtime: UiRuntime::new(skins::BLACK_ICE),
-            typography: Typography::new(),
+            renderer: SoftwareRenderer::default(),
             display: None,
             presented: None,
             pointer: None,
@@ -93,12 +91,8 @@ impl<W: DesktopWorld> Desktop<W> {
         else {
             return Ok(());
         };
-        if u64::from(size.width) * u64::from(size.height) > 12_000_000 {
-            return Err(
-                "window exceeds the desktop fixture's 12 megapixel allocation budget".into(),
-            );
-        }
         let scale = display.window.scale_factor();
+        super::software::validate_dimensions(size.width, size.height, scale)?;
         let width = (f64::from(size.width) / scale) as u32;
         let height = (f64::from(size.height) / scale) as u32;
         let tree = self.world.tree(width >= 760 && height >= 430);
@@ -116,22 +110,17 @@ impl<W: DesktopWorld> Desktop<W> {
             .native_frame(&tree, environment, self.start.elapsed(), id)?;
         display.surface.resize(pixel_width, pixel_height)?;
         let mut buffer = display.surface.buffer_mut()?;
-        let mut canvas = Canvas::new(
-            &mut buffer,
-            size.width,
-            size.height,
-            scale,
-            &mut self.typography,
-        );
-        let targets = paint(
-            &mut canvas,
+        let presented = self.renderer.render(
+            Framebuffer {
+                pixels: &mut buffer,
+                width: size.width,
+                height: size.height,
+                scale,
+            },
             &scene,
-            width,
-            height,
             self.runtime.focus().filter(|_| self.focused),
-            self.world.high_contrast(),
-        );
-        let presented = NativeHitMap::new(&scene, &targets)?;
+            self.world.palette(),
+        )?;
         display.window.pre_present_notify();
         buffer.present()?;
         self.revision = next_revision;
