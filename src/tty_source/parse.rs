@@ -1061,6 +1061,24 @@ mod tests {
     }
 
     #[test]
+    fn completed_private_csi_does_not_hold_following_keys() {
+        let mut parser = Parser::default();
+        // A graphics reply may arrive after the probe deadline and reach the key decoder.
+        parser.advance(b"\x1b[?2;", false);
+        assert_eq!(parser.next(), None);
+        parser.advance(b"3Sa\x1b[C", false);
+        assert_eq!(
+            parser.next(),
+            Some(InternalEvent::Event(Event::Key(KeyCode::Char('a').into())))
+        );
+        assert_eq!(
+            parser.next(),
+            Some(InternalEvent::Event(Event::Key(KeyCode::Right.into())))
+        );
+        assert_eq!(parser.next(), None);
+    }
+
+    #[test]
     fn test_alt_key() {
         assert_eq!(
             parse_event(b"\x1Bc", false).unwrap(),
