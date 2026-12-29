@@ -220,6 +220,12 @@ impl<A: Clone> UiRuntime<A> {
         self.native_stamp = None;
     }
 
+    /// Focus an enabled control in the active scope, only if it is visible
+    /// in the renderer's current native hit map. Focus emits no action.
+    pub fn set_native_focus(&mut self, map: &NativeHitMap, key: &Key) -> bool {
+        self.native_stamp == Some(map.stamp()) && map.is_visible(key) && self.set_focus(key)
+    }
+
     /// Route normalized native keyboard or paste input for a current, submitted
     /// frame. Focus traversal and focused actions require painted targets.
     /// Modal Escape remains available to dismiss the active scope.

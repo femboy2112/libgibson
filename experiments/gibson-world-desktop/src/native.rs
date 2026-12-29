@@ -37,6 +37,7 @@ struct Desktop<W: DesktopWorld> {
     presented: Option<NativeHitMap>,
     pointer: Option<PhysicalPosition<f64>>,
     pressed_target: Option<(NativeFrameId, TargetKey)>,
+    activation_repeats: ActivationRepeats,
     modifiers: ModifiersState,
     composing: bool,
     focused: bool,
@@ -56,6 +57,7 @@ impl<W: DesktopWorld> Desktop<W> {
             presented: None,
             pointer: None,
             pressed_target: None,
+            activation_repeats: ActivationRepeats::default(),
             modifiers: ModifiersState::empty(),
             composing: false,
             focused: false,
@@ -82,6 +84,7 @@ impl<W: DesktopWorld> Desktop<W> {
     fn draw(&mut self) -> Result<(), Box<dyn Error>> {
         self.presented = None;
         self.runtime.invalidate_native_frame();
+        let focus_request = self.world.take_focus_request();
         let Some(display) = self.display.as_mut() else {
             return Ok(());
         };
@@ -110,7 +113,10 @@ impl<W: DesktopWorld> Desktop<W> {
             .native_frame(&tree, environment, self.start.elapsed(), id)?;
         display.surface.resize(pixel_width, pixel_height)?;
         let mut buffer = display.surface.buffer_mut()?;
-        let presented = self.renderer.render(
+        let focused = self.focused;
+        let runtime = &mut self.runtime;
+        let repeats = &mut self.activation_repeats;
+        let presented = self.renderer.render_with_focus(
             Framebuffer {
                 pixels: &mut buffer,
                 width: size.width,
@@ -118,8 +124,8 @@ impl<W: DesktopWorld> Desktop<W> {
                 scale,
             },
             &scene,
-            self.runtime.focus().filter(|_| self.focused),
             self.world.palette(),
+            move |map| resolve_focus(runtime, map, focused, focus_request, repeats),
         )?;
         display.window.pre_present_notify();
         buffer.present()?;
@@ -246,9 +252,15 @@ impl<W: DesktopWorld> ApplicationHandler for Desktop<W> {
                 event,
                 is_synthetic: false,
                 ..
-            } if event.state == ElementState::Pressed && !self.composing => {
-                if let Some(event) = translate_key(event.logical_key, self.modifiers) {
-                    self.keyboard(event_loop, event);
+            } if event.state == ElementState::Pressed
+                && !self.composing
+                && self.focused
+                && self.presented.is_some() =>
+            {
+                if let Some(translated) = translate_key(event.logical_key, self.modifiers) {
+                    if self.activation_repeats.allow(&translated, event.repeat) {
+                        self.keyboard(event_loop, translated);
+                    }
                 }
             }
             WindowEvent::Ime(Ime::Preedit(text, _)) => self.composing = !text.is_empty(),
@@ -262,6 +274,53 @@ impl<W: DesktopWorld> ApplicationHandler for Desktop<W> {
             _ => {}
         }
     }
+}
+
+#[derive(Default)]
+struct ActivationRepeats {
+    enter_blocked: bool,
+    space_blocked: bool,
+}
+
+impl ActivationRepeats {
+    fn block(&mut self) {
+        self.enter_blocked = true;
+        self.space_blocked = true;
+    }
+
+    fn allow(&mut self, event: &Event, repeat: bool) -> bool {
+        let Event::Key(key) = event else {
+            return true;
+        };
+        let blocked = match key.code {
+            KeyCode::Enter => &mut self.enter_blocked,
+            KeyCode::Char(' ') => &mut self.space_blocked,
+            _ => return true,
+        };
+        if !repeat {
+            *blocked = false;
+        }
+        !*blocked
+    }
+}
+
+fn resolve_focus<'runtime, A: Clone>(
+    runtime: &'runtime mut UiRuntime<A>,
+    map: &NativeHitMap,
+    window_focused: bool,
+    requested: Option<TargetKey>,
+    repeats: &mut ActivationRepeats,
+) -> Option<&'runtime TargetKey> {
+    if !window_focused {
+        return None;
+    }
+    if let Some(key) = requested {
+        if runtime.focus() != Some(&key) && runtime.set_native_focus(map, &key) {
+            // A held key belongs to the old focus and cannot activate this control.
+            repeats.block();
+        }
+    }
+    runtime.focus()
 }
 
 fn translate_key(key: Key, state: ModifiersState) -> Option<Event> {
@@ -298,4 +357,174 @@ fn translate_key(key: Key, state: ModifiersState) -> Option<Event> {
         _ => return None,
     };
     Some(Event::Key(KeyEvent::new(code, modifiers)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use gibson::ui::native::{LogicalRect, NativeScene, PaintedTarget};
+    use gibson::ui::{button, column, modal, Element};
+    use std::time::Duration;
+
+    fn frame<'a>(runtime: &mut UiRuntime<u8>, tree: &'a Element<u8>) -> NativeScene<'a> {
+        runtime
+            .native_frame(
+                tree,
+                UiEnvironment::default(),
+                Duration::ZERO,
+                NativeFrameId {
+                    view: 1,
+                    revision: 1,
+                },
+            )
+            .unwrap()
+    }
+
+    fn target(key: &str, x: i32) -> PaintedTarget {
+        let bounds = LogicalRect {
+            x,
+            y: 0,
+            width: 30,
+            height: 24,
+        };
+        PaintedTarget {
+            key: TargetKey::named(key),
+            bounds,
+            clip: bounds,
+        }
+    }
+
+    #[test]
+    fn focus_request_drops_on_blur_and_does_not_activate() {
+        let tree = column().children([
+            button("First").key("first").on_press(1),
+            button("Destination").key("destination").on_press(2),
+        ]);
+        let mut runtime = UiRuntime::new(skins::BLACK_ICE);
+        let scene = frame(&mut runtime, &tree);
+        let map =
+            NativeHitMap::new(&scene, &[target("first", 0), target("destination", 40)]).unwrap();
+        let first = TargetKey::named("first");
+        let destination = TargetKey::named("destination");
+        let enter = Event::Key(KeyEvent::new(KeyCode::Enter, KeyModifiers::empty()));
+        let ctrl_enter = Event::Key(KeyEvent::new(KeyCode::Enter, KeyModifiers::CONTROL));
+        let space = Event::Key(KeyEvent::new(KeyCode::Char(' '), KeyModifiers::empty()));
+        let backspace = Event::Key(KeyEvent::new(KeyCode::Backspace, KeyModifiers::empty()));
+        let mut repeats = ActivationRepeats::default();
+
+        let mut request = Some(destination.clone());
+        assert_eq!(
+            resolve_focus(&mut runtime, &map, false, request.take(), &mut repeats),
+            None
+        );
+        assert_eq!(runtime.focus(), Some(&first));
+        assert_eq!(
+            resolve_focus(&mut runtime, &map, true, request.take(), &mut repeats),
+            Some(&first)
+        );
+        resolve_focus(&mut runtime, &map, true, Some(first.clone()), &mut repeats);
+        assert!(repeats.allow(&enter, true));
+        assert!(repeats.allow(&space, true));
+        assert_eq!(
+            resolve_focus(
+                &mut runtime,
+                &map,
+                true,
+                Some(destination.clone()),
+                &mut repeats
+            ),
+            Some(&destination)
+        );
+        assert!(!repeats.allow(&enter, true));
+        assert!(!repeats.allow(&ctrl_enter, true));
+        assert!(!repeats.allow(&space, true));
+        assert!(repeats.allow(&backspace, true));
+
+        // A fresh Enter is accepted. It does not release the separate Space guard.
+        assert!(repeats.allow(&enter, false));
+        assert!(repeats.allow(&enter, true));
+        assert!(!repeats.allow(&space, true));
+        assert!(repeats.allow(&space, false));
+        assert_eq!(runtime.handle_native_event(&map, &enter).actions, vec![2]);
+        assert!(runtime.handle_native_event(&map, &enter).actions.is_empty());
+    }
+
+    #[test]
+    fn focus_request_refuses_nonpainted_disabled_and_stale_controls() {
+        let tree = column().children([
+            button("First").key("first").on_press(1),
+            button("Skipped by painter").key("hidden").on_press(2),
+            button("Disabled")
+                .key("disabled")
+                .disabled(true)
+                .on_press(3),
+        ]);
+        let mut runtime = UiRuntime::new(skins::BLACK_ICE);
+        let old_scene = frame(&mut runtime, &tree);
+        let old_map =
+            NativeHitMap::new(&old_scene, &[target("first", 0), target("hidden", 40)]).unwrap();
+        let scene = frame(&mut runtime, &tree);
+        let mut clipped = target("hidden", 40);
+        clipped.clip.width = 0;
+        let map = NativeHitMap::new(
+            &scene,
+            &[target("first", 0), clipped, target("disabled", 80)],
+        )
+        .unwrap();
+        let first = TargetKey::named("first");
+        let hidden = TargetKey::named("hidden");
+        let disabled = TargetKey::named("disabled");
+
+        // The old map had painted the same key and uses the same numeric frame ID.
+        assert_eq!(old_map.id(), map.id());
+        assert!(old_map.is_visible(&hidden));
+        assert!(!runtime.set_native_focus(&old_map, &hidden));
+        // Semantic eligibility alone would admit this target.
+        assert!(runtime.set_focus(&hidden));
+        assert!(runtime.set_focus(&first));
+        assert!(!runtime.set_native_focus(&map, &hidden));
+        // Incorrectly reported geometry must not make a disabled control eligible.
+        assert!(map.is_visible(&disabled));
+        assert!(!runtime.set_native_focus(&map, &disabled));
+        assert_eq!(runtime.focus(), Some(&first));
+    }
+
+    #[test]
+    fn focus_request_cannot_leave_the_active_modal() {
+        let tree = column()
+            .child(button("Underlay").key("underlay").on_press(1))
+            .overlay(modal("Foreground").key("foreground").children([
+                button("First").key("first").on_press(2),
+                button("Second").key("second").on_press(3),
+            ]));
+        let mut runtime = UiRuntime::new(skins::BLACK_ICE);
+        let scene = frame(&mut runtime, &tree);
+        let map = NativeHitMap::new(
+            &scene,
+            &[
+                target("underlay", 0),
+                target("first", 40),
+                target("second", 80),
+            ],
+        )
+        .unwrap();
+        let underlay = TargetKey::named("underlay");
+        let first = TargetKey::named("first");
+        let second = TargetKey::named("second");
+        let enter = Event::Key(KeyEvent::new(KeyCode::Enter, KeyModifiers::empty()));
+        let mut repeats = ActivationRepeats::default();
+
+        // A renderer may report background geometry. The runtime still owns scope.
+        assert!(map.is_visible(&underlay));
+        assert_eq!(
+            resolve_focus(&mut runtime, &map, true, Some(underlay), &mut repeats),
+            Some(&first)
+        );
+        assert!(repeats.allow(&enter, true));
+        assert_eq!(
+            resolve_focus(&mut runtime, &map, true, Some(second.clone()), &mut repeats),
+            Some(&second)
+        );
+        assert!(!repeats.allow(&enter, true));
+    }
 }
