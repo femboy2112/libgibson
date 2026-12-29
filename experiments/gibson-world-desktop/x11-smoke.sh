@@ -122,7 +122,7 @@ close_fixture() {
       fi
       pid=''
       receipt=$(grep -E '^fixture destination=' "$output/$route.log") || fail 'fixture receipt missing'
-      [[ $receipt =~ ^fixture\ destination=Inspection\ draft_bytes=${#draft}\ sent_bytes=0\ declined=true\ contrast=false\ frames=[1-9][0-9]*$ ]] ||
+      [[ $receipt =~ ^fixture\ destination=Inspection\ draft_bytes=${#draft}\ sent_bytes=0\ declined=true\ contrast=false$ ]] ||
         fail "unexpected fixture receipt: $receipt"
       printf '%s\n' "$receipt" >"$output/$route-receipt.txt"
       return
@@ -176,9 +176,7 @@ wait_pixel 'decision closed by keyboard' "$width" "$height" 257 387 15121D
 snapshot declined
 close_fixture
 
-# Rendering cadence may differ between equivalent input sequences.
-diff -u <(sed -E 's/ frames=[0-9]+$//' "$output/pointer-receipt.txt") \
-  <(sed -E 's/ frames=[0-9]+$//' "$output/keyboard-receipt.txt")
+diff -u "$output/pointer-receipt.txt" "$output/keyboard-receipt.txt"
 (
   cd -- "$output"
   sha256sum -- ./*.png ./*-receipt.txt >SHA256SUMS
