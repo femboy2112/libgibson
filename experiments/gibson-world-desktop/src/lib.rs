@@ -6,7 +6,7 @@
 pub use gibson;
 #[cfg(feature = "software")]
 pub mod software;
-use gibson::ui::{Control, Element};
+use gibson::ui::{Control, Element, Key};
 use std::time::Duration;
 
 #[cfg(all(feature = "x11", target_os = "linux"))]
@@ -22,6 +22,15 @@ pub trait DesktopWorld {
     fn title(&self) -> &str;
     fn tree(&self, wide: bool) -> Element<Self::Action>;
     fn apply(&mut self, action: Self::Action) -> Control;
+
+    /// Take a one-shot keyboard focus request for the next draw. Return it
+    /// once, for example with `pending_focus.take()`. The window must already
+    /// have OS focus and the control must be eligible and painted in the new
+    /// frame. An unavailable target is skipped, and focusing it emits no action.
+    /// After a transfer, Enter and Space repeats wait for a fresh press of that key.
+    fn take_focus_request(&mut self) -> Option<Key> {
+        None
+    }
 
     fn high_contrast(&self) -> bool {
         false

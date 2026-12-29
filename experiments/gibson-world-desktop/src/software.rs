@@ -95,6 +95,17 @@ impl SoftwareRenderer {
         focus: Option<&Key>,
         palette: Palette,
     ) -> Result<NativeHitMap, Box<dyn Error>> {
+        self.render_with_focus(framebuffer, scene, palette, |_| focus)
+    }
+
+    /// Let the host resolve focus against the same geometry that will be drawn.
+    pub(crate) fn render_with_focus<'focus>(
+        &mut self,
+        framebuffer: Framebuffer<'_>,
+        scene: &NativeScene<'_>,
+        palette: Palette,
+        focus: impl FnOnce(&NativeHitMap) -> Option<&'focus Key>,
+    ) -> Result<NativeHitMap, Box<dyn Error>> {
         let count = u64::from(framebuffer.width) * u64::from(framebuffer.height);
         validate_dimensions(framebuffer.width, framebuffer.height, framebuffer.scale)?;
         if count != framebuffer.pixels.len() as u64 {
@@ -120,6 +131,8 @@ impl SoftwareRenderer {
                     })
             },
         )?;
+        let map = NativeHitMap::new(scene, &list.targets())?;
+        let focus = focus(&map);
         framebuffer.pixels.fill(palette.background);
         let mut canvas = Canvas {
             buffer: framebuffer,
@@ -129,7 +142,7 @@ impl SoftwareRenderer {
         for item in list.items() {
             canvas.paint(item, focus);
         }
-        Ok(NativeHitMap::new(scene, &list.targets())?)
+        Ok(map)
     }
 }
 
