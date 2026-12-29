@@ -284,6 +284,8 @@ fn translate_key(key: Key, state: ModifiersState) -> Option<Event> {
         Key::Named(NamedKey::ArrowDown) => KeyCode::Down,
         Key::Named(NamedKey::Home) => KeyCode::Home,
         Key::Named(NamedKey::End) => KeyCode::End,
+        Key::Named(NamedKey::PageUp) => KeyCode::PageUp,
+        Key::Named(NamedKey::PageDown) => KeyCode::PageDown,
         Key::Named(NamedKey::Space) => KeyCode::Char(' '),
         Key::Character(text) => {
             let mut chars = text.chars();
