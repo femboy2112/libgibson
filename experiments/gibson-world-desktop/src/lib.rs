@@ -6,6 +6,7 @@
 pub use gibson;
 #[cfg(feature = "software")]
 pub mod software;
+use gibson::ui::native::NativeViewportScroll;
 use gibson::ui::{Control, Element, Key};
 use std::time::Duration;
 
@@ -29,6 +30,13 @@ pub trait DesktopWorld {
     /// frame. An unavailable target is skipped, and focusing it emits no action.
     /// After a transfer, Enter and Space repeats wait for a fresh press of that key.
     fn take_focus_request(&mut self) -> Option<Key> {
+        None
+    }
+
+    /// Map wheel or focused Page-key movement to the app's usual presentation
+    /// action. Use the proposed position for the next tree. The shell never
+    /// moves focus or stores the application's viewport position itself.
+    fn scroll_action(&self, _scroll: NativeViewportScroll) -> Option<Self::Action> {
         None
     }
 

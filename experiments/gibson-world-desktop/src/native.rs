@@ -9,7 +9,7 @@ use std::rc::Rc;
 use std::time::Instant;
 use winit::application::ApplicationHandler;
 use winit::dpi::{LogicalSize, PhysicalPosition};
-use winit::event::{ElementState, Ime, MouseButton, WindowEvent};
+use winit::event::{ElementState, Ime, MouseButton, MouseScrollDelta, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
 use winit::keyboard::{Key, ModifiersState, NamedKey};
 use winit::window::{Window, WindowId};
@@ -159,10 +159,40 @@ impl<W: DesktopWorld> Desktop<W> {
         let Some(map) = self.presented.as_ref().filter(|_| self.focused) else {
             return;
         };
+        let page = match &event {
+            Event::Key(key) if key.modifiers.is_empty() => match key.code {
+                KeyCode::PageUp => self.runtime.page_native(map, false),
+                KeyCode::PageDown => self.runtime.page_native(map, true),
+                _ => None,
+            },
+            _ => None,
+        };
+        if let Some(action) = page.and_then(|scroll| self.world.scroll_action(scroll)) {
+            self.apply(event_loop, vec![action]);
+            return;
+        }
         let outcome = self.runtime.handle_native_event(map, &event);
         if outcome.consumed || !outcome.actions.is_empty() {
             self.apply(event_loop, outcome.actions);
         }
+    }
+
+    fn wheel_action(&self, delta: MouseScrollDelta) -> Option<W::Action> {
+        let (x, y) = self.pointer_position()?;
+        let map = self.presented.as_ref()?;
+        let delta = match delta {
+            MouseScrollDelta::LineDelta(_, lines) => 60.0 * f64::from(lines),
+            MouseScrollDelta::PixelDelta(pixel) => {
+                pixel.y / self.display.as_ref()?.window.scale_factor()
+            }
+        };
+        if !delta.is_finite() {
+            return None;
+        }
+        let scroll =
+            self.runtime
+                .scroll_native(map, x, y, -delta.round().clamp(-2048.0, 2048.0) as i32)?;
+        self.world.scroll_action(scroll)
     }
 
     fn redraw(&mut self, event_loop: &ActiveEventLoop) {
@@ -226,6 +256,11 @@ impl<W: DesktopWorld> ApplicationHandler for Desktop<W> {
             WindowEvent::CursorLeft { .. } => {
                 self.pointer = None;
                 self.pressed_target = None;
+            }
+            WindowEvent::MouseWheel { delta, .. } if self.focused => {
+                if let Some(action) = self.wheel_action(delta) {
+                    self.apply(event_loop, vec![action]);
+                }
             }
             WindowEvent::MouseInput {
                 state,

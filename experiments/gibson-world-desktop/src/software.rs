@@ -146,7 +146,7 @@ impl SoftwareRenderer {
                     })
             },
         )?;
-        let map = NativeHitMap::new(scene, &list.targets())?;
+        let map = list.hit_map()?;
         let focus = focus(&map);
         framebuffer.pixels.fill(palette.background);
         let mut canvas = Canvas {
