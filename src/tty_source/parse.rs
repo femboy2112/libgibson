@@ -13,6 +13,7 @@
 //!    host's crossterm raw mode.
 //! 3. The `#[cfg(feature = "bracketed-paste")]` gates are removed: crossterm enables that
 //!    feature by default and LibGibson relies on paste events, so the code is always on.
+//! 4. Unrecognized private CSI sequences are discarded once their final byte arrives.
 //!
 //! [`Parser`] at the end is crossterm 0.29.0's byte accumulator from
 //! `src/event/source/unix/mio.rs`, unchanged apart from visibility.
@@ -257,6 +258,9 @@ pub(crate) fn parse_csi(buffer: &[u8]) -> io::Result<Option<InternalEvent>> {
         b'?' => match buffer[buffer.len() - 1] {
             b'u' => return parse_csi_keyboard_enhancement_flags(buffer),
             b'c' => return parse_csi_primary_device_attributes(buffer),
+            // A late or unfamiliar private response is complete at its CSI final byte.
+            // Clear it so the next key starts with an empty parser buffer.
+            0x40..=0x7e => return Err(could_not_parse_event_error()),
             _ => None,
         },
         b'0'..=b'9' => {
@@ -1058,6 +1062,24 @@ mod tests {
     #[test]
     fn test_possible_esc_sequence() {
         assert_eq!(parse_event(b"\x1B", true).unwrap(), None,);
+    }
+
+    #[test]
+    fn completed_private_csi_does_not_hold_following_keys() {
+        let mut parser = Parser::default();
+        // A graphics reply may arrive after the probe deadline and reach the key decoder.
+        parser.advance(b"\x1b[?2;", false);
+        assert_eq!(parser.next(), None);
+        parser.advance(b"3Sa\x1b[C", false);
+        assert_eq!(
+            parser.next(),
+            Some(InternalEvent::Event(Event::Key(KeyCode::Char('a').into())))
+        );
+        assert_eq!(
+            parser.next(),
+            Some(InternalEvent::Event(Event::Key(KeyCode::Right.into())))
+        );
+        assert_eq!(parser.next(), None);
     }
 
     #[test]

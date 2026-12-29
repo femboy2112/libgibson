@@ -301,6 +301,18 @@ fn scan_files_xtsmgraphics_by_item_not_arrival_order() {
 }
 
 #[test]
+fn scan_status_only_xtsmgraphics_replies_leaves_the_following_key() {
+    let scan = scan_probe_replies(b"\x1b[?2;3S\x1b[?1;3Sa");
+    for reply in [scan.evidence.xtsm_geometry, scan.evidence.xtsm_colors] {
+        let reply = reply.expect("xterm's status-only failure reply is valid");
+        assert_eq!(reply.status, XtsmStatus::Failure);
+        assert!(reply.values.is_empty());
+    }
+    assert_eq!(scan.input, b"a");
+    assert!(scan.incomplete_tail.is_empty());
+}
+
+#[test]
 fn scan_forwards_a_trailing_da1_and_the_input_after_it() {
     let mut raw = Vec::new();
     raw.extend_from_slice(KITTY_OK);
