@@ -185,7 +185,7 @@ impl<A: Clone> UiRuntime<A> {
         let metadata = collect_metadata(element)?;
         self.invalidate_native_frame();
         self.reconcile(&metadata, environment, time);
-        let cx = self.presentation_cx(environment, time);
+        let cx = self.presentation_cx(environment, self.last_time);
         Ok(lower_with_metadata(element, &cx, metadata))
     }
 
@@ -213,9 +213,9 @@ impl<A: Clone> UiRuntime<A> {
         Ok(scene)
     }
 
-    /// Drop pointer eligibility when resize, focus loss, close or a renderer
-    /// failure invalidates the submitted geometry. Render a new frame before
-    /// accepting the next native pointer action.
+    /// Drop input eligibility when resize, focus loss, close or a renderer
+    /// failure invalidates the submitted frame. Render a new frame before
+    /// accepting the next native action.
     pub fn invalidate_native_frame(&mut self) {
         self.native_stamp = None;
     }
