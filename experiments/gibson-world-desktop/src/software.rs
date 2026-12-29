@@ -10,7 +10,7 @@ use gibson::ui::native::layout::{
     arrange, intersect, LayoutMetrics, PlacedNode, PlacedText, TextRole, TextWidth,
 };
 use gibson::ui::native::{LogicalRect, NativeHitMap, NativeKind, NativeScene};
-use gibson::ui::{Emphasis, Key, Tone};
+use gibson::ui::{ControlAppearance, Emphasis, Key, Tone};
 use std::error::Error;
 
 const MAX_PIXELS: u64 = 12_000_000;
@@ -76,6 +76,16 @@ pub struct Framebuffer<'a> {
 pub struct SoftwareRenderer {
     fonts: FontSystem,
     glyphs: SwashCache,
+    heading_style: HeadingStyle,
+}
+
+/// Treatment of semantic headings in both measurement and drawing.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum HeadingStyle {
+    #[default]
+    Standard,
+    SansDisplay,
+    SerifDisplay,
 }
 
 impl Default for SoftwareRenderer {
@@ -83,11 +93,16 @@ impl Default for SoftwareRenderer {
         Self {
             fonts: FontSystem::new(),
             glyphs: SwashCache::new(),
+            heading_style: HeadingStyle::Standard,
         }
     }
 }
 
 impl SoftwareRenderer {
+    pub fn set_heading_style(&mut self, style: HeadingStyle) {
+        self.heading_style = style;
+    }
+
     pub fn render(
         &mut self,
         framebuffer: Framebuffer<'_>,
@@ -118,7 +133,7 @@ impl SoftwareRenderer {
             viewport,
             LayoutMetrics::default(),
             |role, text, width| {
-                let buffer = shape(&mut self.fonts, role, text, width, 1.0);
+                let buffer = shape(&mut self.fonts, self.heading_style, role, text, width, 1.0);
                 buffer
                     .layout_runs()
                     .fold((0.0_f32, 0.0_f32), |(width, height), run| {
@@ -160,13 +175,18 @@ pub(crate) fn validate_dimensions(
 
 fn shape(
     fonts: &mut FontSystem,
+    heading_style: HeadingStyle,
     role: TextRole,
     text: &str,
     width: TextWidth,
     scale: f32,
 ) -> Buffer {
     let (size, line_height, family, weight) = match role {
-        TextRole::Heading => (24.0, 31.0, Family::SansSerif, Weight::SEMIBOLD),
+        TextRole::Heading => match heading_style {
+            HeadingStyle::Standard => (24.0, 31.0, Family::SansSerif, Weight::SEMIBOLD),
+            HeadingStyle::SansDisplay => (32.0, 40.0, Family::SansSerif, Weight::SEMIBOLD),
+            HeadingStyle::SerifDisplay => (34.0, 42.0, Family::Serif, Weight::NORMAL),
+        },
         TextRole::Code => (14.0, 21.0, Family::Monospace, Weight::NORMAL),
         TextRole::Control => (15.0, 21.0, Family::SansSerif, Weight::MEDIUM),
         TextRole::Editor | TextRole::Body => (16.0, 24.0, Family::SansSerif, Weight::NORMAL),
@@ -216,6 +236,12 @@ impl Canvas<'_, '_> {
         let p = self.palette;
         let node = item.node;
         let focused = !node.disabled && focus.is_some() && node.key.as_ref() == focus;
+        let control = matches!(
+            node.kind,
+            NativeKind::Button(_) | NativeKind::Choice(_) | NativeKind::Toggle(_)
+        );
+        let primary =
+            control && !node.disabled && node.control_appearance == ControlAppearance::Primary;
         if let Some(bounds) = item.backdrop {
             self.fill(bounds, 0x000000, 174);
         }
@@ -227,21 +253,31 @@ impl Canvas<'_, '_> {
             | NativeKind::Button(_)
             | NativeKind::Choice(_)
             | NativeKind::Toggle(_) => {
-                let fill = if node.selected { p.selected } else { p.surface };
-                self.fill(item.clip, fill, 255);
-                let border = if node.error.is_some() {
-                    p.danger
+                let quiet = control && node.control_appearance == ControlAppearance::Quiet;
+                if primary {
+                    self.fill(item.clip, p.accent, 255);
+                } else if quiet {
+                    if node.selected {
+                        self.fill(item.clip, p.selected, 255);
+                    }
                 } else {
-                    p.border
-                };
-                self.border(item.bounds, item.clip, border, 1);
+                    let fill = if node.selected { p.selected } else { p.surface };
+                    self.fill(item.clip, fill, 255);
+                }
+                if node.error.is_some() {
+                    self.border(item.bounds, item.clip, p.danger, 1);
+                } else if !quiet && !primary {
+                    self.border(item.bounds, item.clip, p.border, 1);
+                }
             }
             NativeKind::Divider => self.fill(item.clip, p.border, 255),
             NativeKind::Image(source, fit) => self.image(item.bounds, item.clip, source, fit),
             _ => {}
         }
         if let Some(label) = &item.label {
-            let color = if node.disabled {
+            let color = if primary {
+                contrasting_ink(p.accent)
+            } else if node.disabled {
                 p.subdued
             } else {
                 match node.tone {
@@ -257,7 +293,16 @@ impl Canvas<'_, '_> {
             self.text(label, item.clip, color, focused);
         }
         if focused {
-            self.border(item.bounds, item.clip, p.accent, 2);
+            self.border(
+                item.bounds,
+                item.clip,
+                if primary {
+                    contrasting_ink(p.accent)
+                } else {
+                    p.accent
+                },
+                2,
+            );
         }
     }
 
@@ -331,6 +376,7 @@ impl Canvas<'_, '_> {
         };
         let mut layout = shape(
             &mut renderer.fonts,
+            renderer.heading_style,
             label.role,
             &label.text,
             width,
@@ -434,6 +480,24 @@ impl Canvas<'_, '_> {
     }
 }
 
+fn contrasting_ink(rgb: u32) -> u32 {
+    fn linear(channel: u8) -> f32 {
+        let unit = f32::from(channel) / 255.0;
+        if unit <= 0.04045 {
+            unit / 12.92
+        } else {
+            ((unit + 0.055) / 1.055).powf(2.4)
+        }
+    }
+    let (red, green, blue) = channels(rgb);
+    let luminance = 0.2126 * linear(red) + 0.7152 * linear(green) + 0.0722 * linear(blue);
+    if luminance > 0.179 {
+        0x000000
+    } else {
+        0xffffff
+    }
+}
+
 fn unit_position(value: f32) -> f64 {
     if value.is_finite() {
         f64::from(value.clamp(0.0, 1.0))
@@ -529,6 +593,62 @@ mod tests {
         assert_eq!(original_control, renamed_control);
         assert_ne!(original, reordered);
         assert_ne!(original_control, reordered_control);
+    }
+
+    #[test]
+    fn control_appearance_changes_paint_without_changing_actions() {
+        let mut renderer = SoftwareRenderer::default();
+        let mut runtime = UiRuntime::new(skins::BLACK_ICE);
+        let palette = Palette::default();
+        for (revision, (appearance, fill)) in [
+            (ControlAppearance::Standard, palette.surface),
+            (ControlAppearance::Quiet, palette.background),
+            (ControlAppearance::Primary, palette.accent),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let tree = screen().child(
+                button("Select")
+                    .key("option")
+                    .control_appearance(appearance)
+                    .on_press(7),
+            );
+            let scene = runtime
+                .native_frame(
+                    &tree,
+                    UiEnvironment::default(),
+                    Duration::ZERO,
+                    NativeFrameId {
+                        view: 1,
+                        revision: revision as u64 + 1,
+                    },
+                )
+                .unwrap();
+            let mut pixels = vec![0; 240 * 120];
+            let map = renderer
+                .render(
+                    Framebuffer {
+                        pixels: &mut pixels,
+                        width: 240,
+                        height: 120,
+                        scale: 1.0,
+                    },
+                    &scene,
+                    None,
+                    palette,
+                )
+                .unwrap();
+            let point = (0..120)
+                .flat_map(|y| (0..240).map(move |x| (x, y)))
+                .filter(|&(x, y)| map.target_at(x, y) == Some(&Key::named("option")))
+                .nth(240 * 4 + 4)
+                .unwrap();
+            assert_eq!(pixels[(point.1 * 240 + point.0) as usize], fill);
+            assert_eq!(runtime.activate_native(&map, point.0, point.1).actions, [7]);
+        }
+        assert_eq!(contrasting_ink(0xffe4c1), 0x000000);
+        assert_eq!(contrasting_ink(0x251836), 0xffffff);
     }
 
     #[test]

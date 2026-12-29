@@ -7,7 +7,7 @@
 use super::compile::{key, UiMetadata, MAX_UI_ELEMENTS};
 use super::element::{area_cols, Element, ElementKind, Key, ToneSpan};
 use super::interaction::UiError;
-use super::style::{Emphasis, Tone};
+use super::style::{ControlAppearance, Emphasis, Tone};
 use crate::cell::Line;
 use crate::node::{FitIntent, ImageKey};
 use crate::raster::{over_pixel, RgbRaster, RgbaRaster};
@@ -127,6 +127,7 @@ pub struct NativeNode<'a> {
     pub is_target: bool,
     pub tone: Tone,
     pub emphasis: Emphasis,
+    pub control_appearance: ControlAppearance,
     pub image_key: Option<ImageKey>,
     pub error: Option<&'a str>,
     pub hint: Option<&'a str>,
@@ -244,6 +245,7 @@ impl<A> Projection<'_, A> {
             is_target,
             tone: element.tone,
             emphasis: element.emphasis,
+            control_appearance: element.control_appearance,
             image_key: element.image_key,
             error: element.error.as_deref(),
             hint: element.hint.as_deref(),

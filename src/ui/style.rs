@@ -25,6 +25,16 @@ pub enum Emphasis {
     Strong,
 }
 
+/// Optional appearance of an action control. This does not affect interaction,
+/// focus eligibility, layout, or a renderer's interpretation of the action.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum ControlAppearance {
+    #[default]
+    Standard,
+    Quiet,
+    Primary,
+}
+
 /// The spacing budget. Constrained environments may resolve to Compact.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub enum Density {

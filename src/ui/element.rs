@@ -1,7 +1,7 @@
 //! Semantic intent and ordinary Rust builders. No renderer or terminal ownership.
 use super::compile::{BuildCx, PresentationCx};
 use super::motion::MotionRole;
-use super::style::{Density, Elevation, Emphasis, Tone};
+use super::style::{ControlAppearance, Density, Elevation, Emphasis, Tone};
 use crate::{Event, Node, Surface, SurfaceFx, TextAreaState, TextInputState};
 use std::fmt;
 use std::sync::Arc;
@@ -158,6 +158,7 @@ pub struct Element<A> {
     /// [`Element::hint`]: a dim trailing cell on a [`form_row`].
     pub(crate) hint: Option<String>,
     pub(crate) emphasis: Emphasis,
+    pub(crate) control_appearance: ControlAppearance,
     pub(crate) density: Option<Density>,
     pub(crate) elevation: Elevation,
     pub(crate) number: Option<u16>,
@@ -201,6 +202,7 @@ impl<A> Element<A> {
             error: None,
             hint: None,
             emphasis: Emphasis::Normal,
+            control_appearance: ControlAppearance::Standard,
             density: None,
             elevation: Elevation::Flat,
             number: None,
@@ -319,6 +321,12 @@ impl<A> Element<A> {
     }
     pub fn emphasis(mut self, emphasis: Emphasis) -> Self {
         self.emphasis = emphasis;
+        self
+    }
+    /// Set an optional visual treatment for buttons, choices, and toggles.
+    /// Terminal lowering retains its existing treatment.
+    pub fn control_appearance(mut self, appearance: ControlAppearance) -> Self {
+        self.control_appearance = appearance;
         self
     }
     pub fn density(mut self, density: Density) -> Self {
