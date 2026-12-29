@@ -8,6 +8,8 @@ use crate::{AlignItems, Dimension, JustifyContent, Node, Style, SurfaceFx, WrapM
 use std::collections::{BTreeMap, HashMap};
 use std::time::Duration;
 
+pub(crate) const MAX_UI_ELEMENTS: usize = 16_384;
+
 /// Environment for constructing a semantic tree. All clocks are explicit.
 ///
 /// Focus and motion are intentionally absent: they are reconciled *after* the
@@ -118,7 +120,7 @@ pub(crate) fn collect_metadata<A: Clone>(root: &Element<A>) -> Result<UiMetadata
     collect(root, &mut vec![], None, false, &mut out)?;
     Ok(out)
 }
-fn key<A>(el: &Element<A>, path: &[usize]) -> Key {
+pub(crate) fn key<A>(el: &Element<A>, path: &[usize]) -> Key {
     el.key.clone().unwrap_or_else(|| Key::Path(path.to_vec()))
 }
 fn collect<A: Clone>(
@@ -131,8 +133,10 @@ fn collect<A: Clone>(
     if path.len() > 128 {
         return Err(UiError::TooDeep { limit: 128 });
     }
-    if out.keys.len() >= 16384 {
-        return Err(UiError::TooManyElements { limit: 16384 });
+    if out.keys.len() >= MAX_UI_ELEMENTS {
+        return Err(UiError::TooManyElements {
+            limit: MAX_UI_ELEMENTS,
+        });
     }
     let id = key(el, path);
     if !el.children.is_empty()

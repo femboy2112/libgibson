@@ -18,6 +18,7 @@ pub mod hit;
 mod image;
 pub mod interaction;
 pub mod motion;
+pub mod native;
 pub mod prelude;
 pub mod runtime;
 pub mod skin;
