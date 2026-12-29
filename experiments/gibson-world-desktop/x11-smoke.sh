@@ -2,7 +2,7 @@
 # Run an already built synthetic fixture on an available 1x X11 desktop.
 # Usage: x11-smoke.sh /path/to/gibson-world-desktop /path/to/new/receipts
 set -euo pipefail
-export LC_ALL=C.UTF-8
+export LC_ALL=C.UTF-8 OMP_THREAD_LIMIT=1
 
 if [[ $# != 2 || ! -x ${1-} ]]; then
   printf 'Usage: %s /path/to/gibson-world-desktop /path/to/new/receipts\n' "$0" >&2
@@ -59,7 +59,7 @@ key() {
 
 click() {
   focused_window
-  timeout 3 "$xdotool" mousemove --sync --window "$window" "$1" "$2" click 1
+  timeout 3 "$xdotool" mousemove --window "$window" "$1" "$2" click 1
 }
 
 capture() {
