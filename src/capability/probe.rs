@@ -161,14 +161,18 @@ pub fn parse_da1_attributes(bytes: &[u8]) -> Option<Vec<u16>> {
 }
 
 /// Parses a complete XTSMGRAPHICS reply `ESC [ ? Pi ; Ps ; Pv... S`.
+/// An error status may omit the value fields.
 pub fn parse_xtsmgraphics(bytes: &[u8]) -> Option<XtsmReply> {
     let body = bytes.strip_prefix(b"\x1b[?")?.strip_suffix(b"S")?;
     let parts: Vec<&[u8]> = body.split(|b| *b == b';').collect();
-    if parts.len() < 3 {
+    if parts.len() < 2 {
         return None;
     }
     let item: u16 = parse_num(parts[0])?;
     let ps: u16 = parse_num(parts[1])?;
+    if ps == 0 && parts.len() == 2 {
+        return None;
+    }
     let status = match ps {
         0 => XtsmStatus::Success,
         1 => XtsmStatus::ErrorInItem,
